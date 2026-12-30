@@ -7,6 +7,8 @@ __pycache__/
 .pytest_cache/
 backend/*.db
 backend/*.db-journal
+backend/backups/
+backend/.secret_key
 .env
 
 # Node / Frontend

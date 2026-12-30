@@ -13,12 +13,16 @@ To move to PostgreSQL later, you only change DATABASE_URL, for example:
 """
 
 import os
+from pathlib import Path
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
-# SQLite stores everything in a single file (lab.db) next to where you run the server.
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./lab.db")
+# Anchor the default SQLite path to backend/lab.db so the same database file
+# is used regardless of which directory you start the server from.
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_SQLITE_PATH = BACKEND_DIR / "lab.db"
+DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DEFAULT_SQLITE_PATH.as_posix()}")
 
 # SQLite needs this extra option when used with FastAPI; other databases don't.
 connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}

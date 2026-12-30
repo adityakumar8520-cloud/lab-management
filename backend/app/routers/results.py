@@ -1,0 +1,867 @@
+"""Phase 3: Result Entry, Flagging, Approval Workflow & PDF Report Generation router."""
+
+from __future__ import annotations
+
+import json
+from datetime import date, datetime
+from typing import Any, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import Response
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session, joinedload, selectinload
+
+from ..database import get_db
+from ..models import (
+    GeneratedReport,
+    LabSetting,
+    Order,
+    OrderItem,
+    Patient,
+    PatientVisit,
+    ReferenceInterval,
+    ResultAuditEntry,
+    ResultEntry,
+    Sample,
+    StaffUser,
+    Test,
+    TestParameter,
+)
+from ..pdf_report import build_lab_report_pdf
+from ..schemas import (
+    ApproveReportRequest,
+    GeneratedReportMeta,
+    ResultAuditItem,
+    ResultOrderSheet,
+    ResultParameterRow,
+    ResultQueueItem,
+    ResultQueueResponse,
+    SaveResultsRequest,
+)
+from ..security import get_current_user, record_audit_log, require_roles
+
+router = APIRouter(prefix="/api/results", tags=["results"])
+
+
+def _patient_age_years(patient: Patient) -> Optional[int]:
+    if patient.date_of_birth:
+        today = date.today()
+        return (
+            today.year
+            - patient.date_of_birth.year
+            - ((today.month, today.day) < (patient.date_of_birth.month, patient.date_of_birth.day))
+        )
+    return patient.age_years
+
+
+def _doctor_name(order: Order) -> str:
+    if order.doctor is not None:
+        return order.doctor.full_name
+    if order.visit and order.visit.doctor is not None:
+        return order.visit.doctor.full_name
+    if order.visit and order.visit.referring_doctor:
+        return order.visit.referring_doctor
+    if order.patient and order.patient.referring_doctor:
+        return order.patient.referring_doctor
+    return "Walk-in / Self-referred"
+
+
+def _pick_reference_interval(
+    intervals: list[ReferenceInterval],
+    patient_gender: str,
+    patient_age: Optional[int],
+) -> Optional[ReferenceInterval]:
+    """Match active lab-configured interval by gender and age group (specificity order)."""
+    active = [i for i in intervals if i.is_active]
+    if not active:
+        return None
+
+    gender_norm = (patient_gender or "Any").strip().lower()
+    candidates: list[tuple[int, ReferenceInterval]] = []
+    for iv in active:
+        iv_gender = (iv.gender or "Any").strip().lower()
+        if iv_gender not in ("any", gender_norm):
+            continue
+        if patient_age is not None:
+            if iv.age_min_years is not None and patient_age < iv.age_min_years:
+                continue
+            if iv.age_max_years is not None and patient_age > iv.age_max_years:
+                continue
+        score = 0
+        if iv_gender == gender_norm:
+            score += 2
+        if iv.age_min_years is not None or iv.age_max_years is not None:
+            score += 1
+        candidates.append((score, iv))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    return candidates[0][1]
+
+
+def _format_interval_text(iv: Optional[ReferenceInterval]) -> Optional[str]:
+    if iv is None:
+        return None
+    if iv.text_interval and iv.text_interval.strip():
+        return iv.text_interval.strip()
+    if iv.lower_limit is not None and iv.upper_limit is not None:
+        return f"{iv.lower_limit:g} - {iv.upper_limit:g}"
+    if iv.lower_limit is not None:
+        return f">= {iv.lower_limit:g}"
+    if iv.upper_limit is not None:
+        return f"<= {iv.upper_limit:g}"
+    return None
+
+
+def _compute_flag(
+    *,
+    result_type: str,
+    value_numeric: Optional[float],
+    value_text: Optional[str],
+    interval: Optional[ReferenceInterval],
+) -> Optional[str]:
+    """Compute Low/Normal/High/Critical/Abnormal strictly from lab-configured intervals."""
+    if value_numeric is None and (value_text is None or not value_text.strip()):
+        return None
+
+    if result_type == "numerical" and value_numeric is not None:
+        if interval is None:
+            return None
+        if interval.critical_low is not None and value_numeric <= interval.critical_low:
+            return "critical_low"
+        if interval.critical_high is not None and value_numeric >= interval.critical_high:
+            return "critical_high"
+        if interval.lower_limit is not None and value_numeric < interval.lower_limit:
+            return "low"
+        if interval.upper_limit is not None and value_numeric > interval.upper_limit:
+            return "high"
+        if interval.lower_limit is not None or interval.upper_limit is not None:
+            return "normal"
+        return None
+
+    if value_text and value_text.strip():
+        txt = value_text.strip().lower()
+        if interval and interval.text_interval:
+            ref_low = interval.text_interval.strip().lower()
+            if txt == ref_low:
+                return "normal"
+        if any(tok in txt for tok in ("positive", "reactive", "present", "detected")):
+            if "non-reactive" in txt or "non reactive" in txt or "not detected" in txt:
+                return "normal"
+            return "abnormal"
+        if any(tok in txt for tok in ("negative", "non-reactive", "non reactive", "absent", "nil", "normal", "not detected")):
+            return "normal"
+    return None
+
+
+def _sample_summary(samples: list[Sample]) -> tuple[list[str], str, Optional[datetime], Optional[datetime]]:
+    if not samples:
+        return [], "not_generated", None, None
+    codes = [s.sample_code for s in samples]
+    statuses = [s.status for s in samples]
+    if all(st == "completed" for st in statuses):
+        overall = "completed"
+    elif any(st == "in_processing" for st in statuses):
+        overall = "in_processing"
+    elif any(st == "received" for st in statuses):
+        overall = "received"
+    elif any(st == "collected" for st in statuses):
+        overall = "collected"
+    elif all(st == "rejected" for st in statuses):
+        overall = "rejected"
+    else:
+        overall = "pending_collection"
+    collected_dates = [s.collected_at for s in samples if s.collected_at]
+    received_dates = [s.received_at for s in samples if s.received_at]
+    return (
+        codes,
+        overall,
+        min(collected_dates) if collected_dates else None,
+        min(received_dates) if received_dates else None,
+    )
+
+
+def _build_parameter_rows(
+    db: Session,
+    order: Order,
+) -> list[ResultParameterRow]:
+    """Resolve dynamic parameters for all order items merged with saved ResultEntry rows."""
+    patient_age = _patient_age_years(order.patient)
+    existing_entries = db.scalars(
+        select(ResultEntry).where(ResultEntry.order_id == order.id)
+    ).all()
+    entry_by_key: dict[tuple[int, str], ResultEntry] = {
+        (e.test_id, e.parameter_code_snapshot): e for e in existing_entries
+    }
+
+    rows: list[ResultParameterRow] = []
+    if order.items:
+        test_ids = list({item.test_id for item in order.items})
+        tests = db.scalars(
+            select(Test)
+            .options(selectinload(Test.parameters).selectinload(TestParameter.reference_intervals))
+            .where(Test.id.in_(test_ids))
+        ).all()
+        test_map = {t.id: t for t in tests}
+
+        for item in order.items:
+            test = test_map.get(item.test_id)
+            if test is None:
+                continue
+            enabled_params = [p for p in test.parameters if p.is_enabled]
+            if not enabled_params:
+                existing = entry_by_key.get((test.id, test.code))
+                rows.append(
+                    ResultParameterRow(
+                        result_entry_id=existing.id if existing else None,
+                        order_item_id=item.id,
+                        test_id=test.id,
+                        test_code=item.test_code_snapshot,
+                        test_name=item.test_name_snapshot,
+                        department=item.department_snapshot or test.department or "OTHER",
+                        parameter_id=None,
+                        parameter_code=test.code,
+                        parameter_name=item.test_name_snapshot,
+                        result_type="qualitative",
+                        display_order=1,
+                        value_numeric=existing.value_numeric if existing else None,
+                        value_text=existing.value_text if existing else None,
+                        flag=existing.flag if existing else None,
+                        remarks=existing.remarks if existing else None,
+                    )
+                )
+                continue
+
+            for p in sorted(enabled_params, key=lambda x: (x.display_order, x.id)):
+                iv = _pick_reference_interval(
+                    p.reference_intervals, order.patient.gender, patient_age
+                )
+                existing = entry_by_key.get((test.id, p.parameter_code))
+                ref_text = _format_interval_text(iv) or (
+                    existing.reference_text_snapshot if existing else None
+                )
+                rows.append(
+                    ResultParameterRow(
+                        result_entry_id=existing.id if existing else None,
+                        order_item_id=item.id,
+                        test_id=test.id,
+                        test_code=item.test_code_snapshot,
+                        test_name=item.test_name_snapshot,
+                        department=item.department_snapshot or test.department or "OTHER",
+                        parameter_id=p.id,
+                        parameter_code=p.parameter_code,
+                        parameter_name=p.parameter_name,
+                        group_name=p.group_name,
+                        result_type=p.result_type,
+                        unit=p.unit,
+                        reference_text=ref_text,
+                        lower_limit=iv.lower_limit if iv else (existing.lower_limit_snapshot if existing else None),
+                        upper_limit=iv.upper_limit if iv else (existing.upper_limit_snapshot if existing else None),
+                        critical_low=iv.critical_low if iv else None,
+                        critical_high=iv.critical_high if iv else None,
+                        has_verified_interval=iv is not None,
+                        display_order=p.display_order,
+                        value_numeric=existing.value_numeric if existing else None,
+                        value_text=existing.value_text if existing else None,
+                        flag=existing.flag if existing else None,
+                        remarks=existing.remarks if existing else None,
+                    )
+                )
+    return rows
+
+
+def _load_order_full(db: Session, order_id: int, lab_id: int) -> Order:
+    order = db.scalar(
+        select(Order)
+        .options(
+            joinedload(Order.patient),
+            joinedload(Order.doctor),
+            joinedload(Order.visit).joinedload(PatientVisit.doctor),
+            selectinload(Order.items),
+        )
+        .where(Order.id == order_id, Order.lab_id == lab_id)
+    )
+    if order is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found.")
+    return order
+
+
+def _build_report_snapshot(
+    db: Session,
+    order: Order,
+    approver: Optional[StaffUser],
+) -> dict[str, Any]:
+    lab = db.get(LabSetting, order.lab_id)
+    samples = db.scalars(
+        select(Sample).where(Sample.order_id == order.id, Sample.status != "rejected")
+    ).all()
+    sample_codes, _sample_status, collected_at, received_at = _sample_summary(samples)
+    param_rows = _build_parameter_rows(db, order)
+
+    return {
+        "report_code": order.report_code or order.order_code,
+        "generated_at": datetime.now().isoformat(),
+        "approved_at": order.approved_at.isoformat() if order.approved_at else None,
+        "approved_by_name": (
+            lab.default_signatory_name
+            if lab and lab.default_signatory_name
+            else (approver.full_name if approver else None)
+        ),
+        "approved_by_qualification": (
+            lab.default_signatory_qualification
+            if lab and lab.default_signatory_qualification
+            else (approver.qualification if approver else None)
+        ),
+        "approved_by_designation": (
+            lab.default_signatory_designation
+            if lab and lab.default_signatory_designation
+            else (approver.designation if approver else None)
+        ),
+        "lab": {
+            "lab_name": lab.lab_name if lab else "",
+            "tagline": lab.tagline if lab else None,
+            "address": lab.address if lab else None,
+            "city": lab.city if lab else None,
+            "state": lab.state if lab else None,
+            "pin_code": lab.pin_code if lab else None,
+            "phone": lab.phone if lab else None,
+            "email": lab.email if lab else None,
+            "website": lab.website if lab else None,
+            "registration_number": lab.registration_number if lab else None,
+            "accreditation_info": lab.accreditation_info if lab else None,
+            "logo_data_url": lab.logo_data_url if lab else None,
+            "report_header_note": lab.report_header_note if lab else None,
+            "report_footer_note": lab.report_footer_note if lab else None,
+            "report_disclaimer": lab.report_disclaimer if lab else None,
+            "default_signatory_name": lab.default_signatory_name if lab else None,
+            "default_signatory_qualification": lab.default_signatory_qualification if lab else None,
+            "default_signatory_designation": lab.default_signatory_designation if lab else None,
+            "default_signatory_reg_no": lab.default_signatory_reg_no if lab else None,
+            "default_signatory_signature_data_url": (
+                lab.default_signatory_signature_data_url if lab else None
+            ),
+            "show_patient_phone_on_report": lab.show_patient_phone_on_report if lab else True,
+        },
+        "patient": {
+            "code": order.patient.patient_code,
+            "name": order.patient.full_name,
+            "gender": order.patient.gender,
+            "age": _patient_age_years(order.patient),
+            "phone": order.patient.phone,
+        },
+        "order": {
+            "order_code": order.order_code,
+            "referring_doctor": _doctor_name(order),
+            "sample_codes": sample_codes,
+            "collection_date": collected_at.isoformat() if collected_at else None,
+            "received_date": received_at.isoformat() if received_at else None,
+        },
+        "parameters": [r.model_dump() for r in param_rows],
+    }
+
+
+@router.get("/queue", response_model=ResultQueueResponse)
+def list_result_queue(
+    q: Optional[str] = Query(default=None),
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    current_user: StaffUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    stmt = (
+        select(Order)
+        .options(
+            joinedload(Order.patient),
+            joinedload(Order.doctor),
+            joinedload(Order.visit).joinedload(PatientVisit.doctor),
+            selectinload(Order.items),
+        )
+        .where(Order.lab_id == current_user.lab_id)
+        .order_by(Order.created_at.desc(), Order.id.desc())
+    )
+
+    if status_filter and status_filter != "all":
+        if status_filter == "completed":
+            stmt = stmt.where(Order.status.in_(("approved", "report_generated")))
+        else:
+            stmt = stmt.where(Order.status == status_filter)
+
+    if q and q.strip():
+        pattern = f"%{q.strip()}%"
+        stmt = stmt.join(Order.patient).where(
+            or_(
+                Order.order_code.ilike(pattern),
+                Order.report_code.ilike(pattern),
+                Patient.patient_code.ilike(pattern),
+                Patient.full_name.ilike(pattern),
+                Patient.phone.ilike(pattern),
+            )
+        )
+
+    orders = db.scalars(stmt).all()
+    if not orders:
+        return ResultQueueResponse(items=[], total=0)
+
+    order_ids = [o.id for o in orders]
+    all_samples = db.scalars(
+        select(Sample).where(Sample.order_id.in_(order_ids))
+    ).all()
+    samples_by_order: dict[int, list[Sample]] = {}
+    for s in all_samples:
+        samples_by_order.setdefault(s.order_id, []).append(s)
+
+    all_entries = db.scalars(
+        select(ResultEntry).where(ResultEntry.order_id.in_(order_ids))
+    ).all()
+    entries_by_order: dict[int, list[ResultEntry]] = {}
+    for e in all_entries:
+        entries_by_order.setdefault(e.order_id, []).append(e)
+
+    gen_order_ids = set(
+        db.scalars(
+            select(GeneratedReport.order_id).where(GeneratedReport.order_id.in_(order_ids))
+        ).all()
+    )
+
+    # Parameter counts per test
+    test_ids = {i.test_id for o in orders for i in o.items}
+    param_counts: dict[int, int] = {}
+    if test_ids:
+        for t in db.scalars(
+            select(Test).options(selectinload(Test.parameters)).where(Test.id.in_(test_ids))
+        ).all():
+            enabled = sum(1 for p in t.parameters if p.is_enabled)
+            param_counts[t.id] = enabled if enabled > 0 else 1
+
+    queue_items: list[ResultQueueItem] = []
+    for o in orders:
+        sample_codes, sample_status, _, _ = _sample_summary(samples_by_order.get(o.id, []))
+        total_params = sum(param_counts.get(i.test_id, 1) for i in o.items)
+        entries = entries_by_order.get(o.id, [])
+        entered = sum(
+            1
+            for e in entries
+            if e.value_numeric is not None or (e.value_text and e.value_text.strip())
+        )
+        abnormal = sum(
+            1
+            for e in entries
+            if (e.flag or "").lower() in ("low", "high", "critical_low", "critical_high", "abnormal")
+        )
+        queue_items.append(
+            ResultQueueItem(
+                order_id=o.id,
+                order_code=o.order_code,
+                report_code=o.report_code,
+                patient_id=o.patient_id,
+                patient_code=o.patient.patient_code,
+                patient_name=o.patient.full_name,
+                patient_gender=o.patient.gender,
+                patient_age=_patient_age_years(o.patient),
+                referring_doctor=_doctor_name(o),
+                order_status=o.status,
+                test_names=[i.test_name_snapshot for i in o.items],
+                sample_codes=sample_codes,
+                sample_status=sample_status,
+                total_parameters=total_params,
+                entered_parameters=entered,
+                abnormal_count=abnormal,
+                has_generated_report=o.id in gen_order_ids,
+                created_at=o.created_at,
+                result_entered_at=o.result_entered_at,
+                approved_at=o.approved_at,
+            )
+        )
+
+    return ResultQueueResponse(items=queue_items, total=len(queue_items))
+
+
+@router.get("/orders/{order_id}", response_model=ResultOrderSheet)
+def get_order_result_sheet(
+    order_id: int,
+    current_user: StaffUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    order = _load_order_full(db, order_id, current_user.lab_id)
+    samples = db.scalars(select(Sample).where(Sample.order_id == order.id)).all()
+    sample_codes, sample_status, collected_at, received_at = _sample_summary(samples)
+    parameters = _build_parameter_rows(db, order)
+
+    audits = db.scalars(
+        select(ResultAuditEntry)
+        .where(ResultAuditEntry.order_id == order.id)
+        .order_by(ResultAuditEntry.created_at.desc(), ResultAuditEntry.id.desc())
+    ).all()
+
+    reports = db.scalars(
+        select(GeneratedReport)
+        .where(GeneratedReport.order_id == order.id)
+        .order_by(GeneratedReport.version.desc())
+    ).all()
+
+    approver_name = None
+    if order.approved_by_id:
+        approver = db.get(StaffUser, order.approved_by_id)
+        if approver:
+            approver_name = approver.full_name
+
+    return ResultOrderSheet(
+        order_id=order.id,
+        order_code=order.order_code,
+        report_code=order.report_code,
+        order_status=order.status,
+        patient_id=order.patient_id,
+        patient_code=order.patient.patient_code,
+        patient_name=order.patient.full_name,
+        patient_gender=order.patient.gender,
+        patient_age=_patient_age_years(order.patient),
+        patient_phone=order.patient.phone,
+        referring_doctor=_doctor_name(order),
+        visit_code=order.visit.visit_code if order.visit else None,
+        sample_codes=sample_codes,
+        sample_status=sample_status,
+        collection_date=collected_at,
+        received_date=received_at,
+        result_entered_at=order.result_entered_at,
+        reviewed_at=order.reviewed_at,
+        approved_at=order.approved_at,
+        approved_by_name=approver_name,
+        created_at=order.created_at,
+        parameters=parameters,
+        audit_history=[ResultAuditItem.model_validate(a) for a in audits],
+        generated_reports=[GeneratedReportMeta.model_validate(r) for r in reports],
+    )
+
+
+@router.put("/orders/{order_id}", response_model=ResultOrderSheet)
+def save_order_results(
+    order_id: int,
+    payload: SaveResultsRequest,
+    current_user: StaffUser = Depends(
+        require_roles("administrator", "technician", "approver")
+    ),
+    db: Session = Depends(get_db),
+):
+    order = _load_order_full(db, order_id, current_user.lab_id)
+    if order.status in ("approved", "report_generated") and current_user.role != "administrator":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Approved/generated reports are locked. Only an Administrator can create an amended revision.",
+        )
+
+    patient_age = _patient_age_years(order.patient)
+    item_by_test = {item.test_id: item for item in order.items}
+    test_ids = list({v.test_id for v in payload.values} | set(item_by_test.keys()))
+    tests = db.scalars(
+        select(Test)
+        .options(selectinload(Test.parameters).selectinload(TestParameter.reference_intervals))
+        .where(Test.id.in_(test_ids))
+    ).all()
+    test_map = {t.id: t for t in tests}
+
+    existing_entries = db.scalars(
+        select(ResultEntry).where(ResultEntry.order_id == order.id)
+    ).all()
+    entry_map: dict[tuple[int, str], ResultEntry] = {
+        (e.test_id, e.parameter_code_snapshot): e for e in existing_entries
+    }
+
+    now = datetime.now()
+    changed_count = 0
+
+    for item_in in payload.values:
+        test = test_map.get(item_in.test_id)
+        if test is None:
+            continue
+        order_item = item_by_test.get(test.id)
+        param = next(
+            (p for p in test.parameters if p.parameter_code == item_in.parameter_code),
+            None,
+        )
+        interval = (
+            _pick_reference_interval(
+                param.reference_intervals, order.patient.gender, patient_age
+            )
+            if param
+            else None
+        )
+        result_type = param.result_type if param else "qualitative"
+        val_num = item_in.value_numeric
+        val_txt = item_in.value_text.strip() if item_in.value_text else None
+
+        if result_type == "numerical" and val_txt and val_num is None:
+            try:
+                val_num = float(val_txt)
+                val_txt = None
+            except ValueError:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Parameter '{param.parameter_name if param else item_in.parameter_code}' requires a numerical value.",
+                )
+
+        new_flag = _compute_flag(
+            result_type=result_type,
+            value_numeric=val_num,
+            value_text=val_txt,
+            interval=interval,
+        )
+        new_display = f"{val_num:g}" if val_num is not None else (val_txt or "")
+
+        key = (test.id, item_in.parameter_code)
+        entry = entry_map.get(key)
+        if entry is None:
+            if val_num is None and not val_txt and not item_in.remarks:
+                continue
+            entry = ResultEntry(
+                lab_id=order.lab_id,
+                order_id=order.id,
+                order_item_id=item_in.order_item_id or (order_item.id if order_item else None),
+                test_id=test.id,
+                parameter_id=param.id if param else None,
+                test_code_snapshot=order_item.test_code_snapshot if order_item else test.code,
+                test_name_snapshot=order_item.test_name_snapshot if order_item else test.name,
+                department_snapshot=(
+                    order_item.department_snapshot if order_item else (test.department or "OTHER")
+                ),
+                parameter_code_snapshot=item_in.parameter_code,
+                parameter_name_snapshot=param.parameter_name if param else test.name,
+                group_name_snapshot=param.group_name if param else None,
+                result_type_snapshot=result_type,
+                unit_snapshot=param.unit if param else None,
+                reference_text_snapshot=_format_interval_text(interval),
+                lower_limit_snapshot=interval.lower_limit if interval else None,
+                upper_limit_snapshot=interval.upper_limit if interval else None,
+                display_order=param.display_order if param else 1,
+                value_numeric=val_num,
+                value_text=val_txt,
+                flag=new_flag,
+                remarks=item_in.remarks,
+                entered_by_id=current_user.id,
+                entered_at=now,
+                updated_at=now,
+            )
+            db.add(entry)
+            db.flush()
+            entry_map[key] = entry
+            db.add(
+                ResultAuditEntry(
+                    lab_id=order.lab_id,
+                    order_id=order.id,
+                    result_entry_id=entry.id,
+                    parameter_name=entry.parameter_name_snapshot,
+                    old_value=None,
+                    new_value=new_display or None,
+                    old_flag=None,
+                    new_flag=new_flag,
+                    reason=payload.reason or "Initial result entry",
+                    staff_user_id=current_user.id,
+                    staff_name=current_user.full_name,
+                    staff_role=current_user.role,
+                    created_at=now,
+                )
+            )
+            changed_count += 1
+        else:
+            old_display = (
+                f"{entry.value_numeric:g}"
+                if entry.value_numeric is not None
+                else (entry.value_text or "")
+            )
+            old_flag = entry.flag
+            if old_display != new_display or (entry.remarks or "") != (item_in.remarks or ""):
+                entry.value_numeric = val_num
+                entry.value_text = val_txt
+                entry.flag = new_flag
+                entry.remarks = item_in.remarks
+                entry.reference_text_snapshot = _format_interval_text(interval) or entry.reference_text_snapshot
+                entry.lower_limit_snapshot = interval.lower_limit if interval else entry.lower_limit_snapshot
+                entry.upper_limit_snapshot = interval.upper_limit if interval else entry.upper_limit_snapshot
+                entry.updated_at = now
+                db.add(
+                    ResultAuditEntry(
+                        lab_id=order.lab_id,
+                        order_id=order.id,
+                        result_entry_id=entry.id,
+                        parameter_name=entry.parameter_name_snapshot,
+                        old_value=old_display or None,
+                        new_value=new_display or None,
+                        old_flag=old_flag,
+                        new_flag=new_flag,
+                        reason=payload.reason or "Result updated",
+                        staff_user_id=current_user.id,
+                        staff_name=current_user.full_name,
+                        staff_role=current_user.role,
+                        created_at=now,
+                    )
+                )
+                changed_count += 1
+
+    db.flush()
+
+    if payload.action == "submit_for_approval":
+        # Prevent accidental submission of incomplete results
+        rows = _build_parameter_rows(db, order)
+        missing = [
+            r.parameter_name
+            for r in rows
+            if r.value_numeric is None and (r.value_text is None or not r.value_text.strip())
+        ]
+        if missing:
+            sample_list = ", ".join(missing[:5])
+            suffix = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Cannot submit incomplete results. Missing value(s) for: {sample_list}{suffix}. Save as Draft instead.",
+            )
+        order.result_entered_at = order.result_entered_at or now
+        order.reviewed_at = now
+        order.status = "reviewed"
+        record_audit_log(
+            db,
+            user=current_user,
+            action="results.submit_for_approval",
+            entity_type="order",
+            entity_id=order.report_code or order.order_code,
+            summary=f"Submitted complete results for {order.order_code} to Awaiting Approval.",
+        )
+    else:
+        if order.status == "booked":
+            order.status = "draft"
+        order.result_entered_at = order.result_entered_at or now
+        record_audit_log(
+            db,
+            user=current_user,
+            action="results.save_draft",
+            entity_type="order",
+            entity_id=order.report_code or order.order_code,
+            summary=f"Saved draft results for {order.order_code} ({changed_count} change(s)).",
+        )
+
+    db.commit()
+    return get_order_result_sheet(order.id, current_user=current_user, db=db)
+
+
+@router.post("/orders/{order_id}/approve", response_model=ResultOrderSheet)
+def approve_and_generate_report(
+    order_id: int,
+    payload: ApproveReportRequest = ApproveReportRequest(),
+    current_user: StaffUser = Depends(require_roles("administrator", "approver")),
+    db: Session = Depends(get_db),
+):
+    order = _load_order_full(db, order_id, current_user.lab_id)
+    if order.status == "booked":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot approve an order before results are entered.",
+        )
+
+    rows = _build_parameter_rows(db, order)
+    if rows:
+        missing = [
+            r.parameter_name
+            for r in rows
+            if r.value_numeric is None and (r.value_text is None or not r.value_text.strip())
+        ]
+        if missing:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Cannot approve incomplete report. Missing value(s) for: {', '.join(missing[:5])}.",
+            )
+
+    now = datetime.now()
+    order.result_entered_at = order.result_entered_at or now
+    order.reviewed_at = order.reviewed_at or now
+    order.approved_at = now
+    order.approved_by_id = current_user.id
+    order.status = "report_generated"
+
+    existing_versions = db.scalars(
+        select(GeneratedReport.version).where(GeneratedReport.order_id == order.id)
+    ).all()
+    next_version = (max(existing_versions) if existing_versions else 0) + 1
+    report_code = order.report_code or order.order_code
+
+    snapshot = _build_report_snapshot(db, order, current_user)
+    filename = f"{report_code}_v{next_version}.pdf"
+    gen = GeneratedReport(
+        lab_id=order.lab_id,
+        order_id=order.id,
+        report_code=report_code,
+        version=next_version,
+        snapshot_json=json.dumps(snapshot, default=str),
+        pdf_filename=filename,
+        approved_by_name=current_user.full_name,
+        approved_by_designation=current_user.designation or current_user.qualification or current_user.role.title(),
+        approved_at=now,
+        generated_by_id=current_user.id,
+        generated_by_name=current_user.full_name,
+        generated_at=now,
+    )
+    db.add(gen)
+
+    record_audit_log(
+        db,
+        user=current_user,
+        action="report.approve_and_generate",
+        entity_type="report",
+        entity_id=report_code,
+        summary=(
+            f"Approved & generated PDF report {report_code} v{next_version}"
+            + (f" ({payload.notes})" if payload.notes else ".")
+        ),
+    )
+    db.commit()
+    return get_order_result_sheet(order.id, current_user=current_user, db=db)
+
+
+@router.get("/orders/{order_id}/pdf")
+def download_order_pdf(
+    order_id: int,
+    current_user: StaffUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    order = _load_order_full(db, order_id, current_user.lab_id)
+    latest_report = db.scalar(
+        select(GeneratedReport)
+        .where(GeneratedReport.order_id == order.id)
+        .order_by(GeneratedReport.version.desc())
+        .limit(1)
+    )
+
+    if latest_report is not None:
+        snapshot = json.loads(latest_report.snapshot_json)
+        pdf_bytes = build_lab_report_pdf(snapshot, is_draft=False)
+        filename = latest_report.pdf_filename
+    else:
+        approver = db.get(StaffUser, order.approved_by_id) if order.approved_by_id else None
+        snapshot = _build_report_snapshot(db, order, approver)
+        is_draft = order.status not in ("approved", "report_generated")
+        pdf_bytes = build_lab_report_pdf(snapshot, is_draft=is_draft)
+        code = order.report_code or order.order_code
+        filename = f"{code}_{'draft' if is_draft else 'final'}.pdf"
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/reports/{report_id}/pdf")
+def download_generated_report_version(
+    report_id: int,
+    current_user: StaffUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    report = db.get(GeneratedReport, report_id)
+    if report is None or report.lab_id != current_user.lab_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Generated report not found."
+        )
+    snapshot = json.loads(report.snapshot_json)
+    pdf_bytes = build_lab_report_pdf(snapshot, is_draft=False)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{report.pdf_filename}"'},
+    )
