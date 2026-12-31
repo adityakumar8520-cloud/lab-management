@@ -387,7 +387,7 @@ export default function Samples() {
         </head>
         <body>
           <div class="label">
-            <div style="font-size:11px;font-weight:bold;text-transform:uppercase;color:#0f766e;">LabPulse Specimen Label</div>
+            <div style="font-size:11px;font-weight:bold;text-transform:uppercase;color:#0f766e;">Specimen Label</div>
             <div class="code">${sample.sample_code}</div>
             <div class="bars">|| ||| | || ||| || ||| | |||</div>
             <div class="meta">

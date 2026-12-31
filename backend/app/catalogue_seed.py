@@ -5,12 +5,12 @@ names, units, specimen types, and result formats are seeded; biological
 reference intervals are left configurable for laboratory professionals.
 """
 
-from datetime import datetime
+from datetime import date, datetime
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .models import Test, TestParameter
+from .models import ReferenceInterval, Test, TestParameter
 
 # (code, name, department, price, specimen_type, report_format, display_order)
 CATALOGUE_TESTS = [
@@ -279,3 +279,160 @@ def ensure_test_catalogue(db: Session, lab_id: int = 1) -> None:
             )
 
     db.commit()
+
+
+# Default editable template biological reference intervals (standard adult values).
+# Laboratories must review & adjust these against their own analyzers, reagent kits, and local populations.
+_TEMPLATE_NOTE = (
+    "Standard adult template range — verify against your analyzer/reagent kit before clinical use."
+)
+
+# parameter_code -> list of dicts (gender, age_min_years, age_max_years, lower_limit, upper_limit,
+#                                   critical_low, critical_high, text_interval, notes)
+DEFAULT_REFERENCE_INTERVALS: dict[str, list[dict]] = {
+    # HAEMATOLOGY / CBC
+    "HB": [
+        {"gender": "Male", "age_min_years": 18, "age_max_years": 120, "lower_limit": 13.0, "upper_limit": 17.0, "critical_low": 7.0, "critical_high": 20.0},
+        {"gender": "Female", "age_min_years": 18, "age_max_years": 120, "lower_limit": 12.0, "upper_limit": 15.5, "critical_low": 7.0, "critical_high": 20.0},
+    ],
+    "TLC": [{"gender": "Any", "lower_limit": 4000, "upper_limit": 11000, "critical_low": 2000, "critical_high": 30000}],
+    "TC": [{"gender": "Any", "lower_limit": 4000, "upper_limit": 11000, "critical_low": 2000, "critical_high": 30000}],
+    "NEUT": [{"gender": "Any", "lower_limit": 40, "upper_limit": 75}],
+    "LYMPH": [{"gender": "Any", "lower_limit": 20, "upper_limit": 45}],
+    "EOS": [{"gender": "Any", "lower_limit": 1, "upper_limit": 6}],
+    "MONO": [{"gender": "Any", "lower_limit": 2, "upper_limit": 10}],
+    "BASO": [{"gender": "Any", "lower_limit": 0, "upper_limit": 2}],
+    "RBC": [
+        {"gender": "Male", "age_min_years": 18, "age_max_years": 120, "lower_limit": 4.5, "upper_limit": 5.9},
+        {"gender": "Female", "age_min_years": 18, "age_max_years": 120, "lower_limit": 4.0, "upper_limit": 5.2},
+    ],
+    "HCT": [
+        {"gender": "Male", "age_min_years": 18, "age_max_years": 120, "lower_limit": 40.0, "upper_limit": 54.0},
+        {"gender": "Female", "age_min_years": 18, "age_max_years": 120, "lower_limit": 36.0, "upper_limit": 48.0},
+    ],
+    "MCV": [{"gender": "Any", "lower_limit": 80.0, "upper_limit": 100.0}],
+    "MCH": [{"gender": "Any", "lower_limit": 27.0, "upper_limit": 32.0}],
+    "MCHC": [{"gender": "Any", "lower_limit": 32.0, "upper_limit": 36.0}],
+    "RDW_CV": [{"gender": "Any", "lower_limit": 11.5, "upper_limit": 14.5}],
+    "RDW_SD": [{"gender": "Any", "lower_limit": 39.0, "upper_limit": 46.0}],
+    "PLT": [{"gender": "Any", "lower_limit": 150.0, "upper_limit": 450.0, "critical_low": 50.0, "critical_high": 1000.0}],
+    "PCT": [{"gender": "Any", "lower_limit": 0.15, "upper_limit": 0.36}],
+    "MPV": [{"gender": "Any", "lower_limit": 7.5, "upper_limit": 11.5}],
+    "P_LCR": [{"gender": "Any", "lower_limit": 15.0, "upper_limit": 35.0}],
+    "P_LCC": [{"gender": "Any", "lower_limit": 30.0, "upper_limit": 90.0}],
+    "ESR": [
+        {"gender": "Male", "age_min_years": 18, "age_max_years": 120, "lower_limit": 0, "upper_limit": 15},
+        {"gender": "Female", "age_min_years": 18, "age_max_years": 120, "lower_limit": 0, "upper_limit": 20},
+    ],
+    # BIOCHEMISTRY - BLOOD SUGAR
+    "FBS": [{"gender": "Any", "lower_limit": 70, "upper_limit": 100, "critical_low": 50, "critical_high": 400}],
+    "PPBS": [{"gender": "Any", "lower_limit": 70, "upper_limit": 140, "critical_low": 50, "critical_high": 400}],
+    "RBS": [{"gender": "Any", "lower_limit": 70, "upper_limit": 140, "critical_low": 50, "critical_high": 400}],
+    "BS": [{"gender": "Any", "lower_limit": 70, "upper_limit": 140, "critical_low": 50, "critical_high": 400}],
+    "HBA1C": [{
+        "gender": "Any",
+        "lower_limit": 4.0,
+        "upper_limit": 5.6,
+        "notes": "Normal: <5.7% | Prediabetes: 5.7-6.4% | Diabetes: >=6.5% (template — verify before clinical use).",
+    }],
+    # BIOCHEMISTRY - LIPID PROFILE
+    "CHOL": [{"gender": "Any", "lower_limit": 0, "upper_limit": 200, "text_interval": "Desirable: < 200"}],
+    "TGL": [{"gender": "Any", "lower_limit": 0, "upper_limit": 150, "text_interval": "Normal: < 150"}],
+    "HDL": [
+        {"gender": "Male", "age_min_years": 18, "age_max_years": 120, "lower_limit": 40, "upper_limit": 100, "text_interval": "> 40"},
+        {"gender": "Female", "age_min_years": 18, "age_max_years": 120, "lower_limit": 50, "upper_limit": 100, "text_interval": "> 50"},
+    ],
+    "LDL": [{"gender": "Any", "lower_limit": 0, "upper_limit": 100, "text_interval": "Optimal: < 100"}],
+    "VLDL": [{"gender": "Any", "lower_limit": 5, "upper_limit": 30}],
+    # BIOCHEMISTRY - LFT
+    "TBIL": [{"gender": "Any", "lower_limit": 0.2, "upper_limit": 1.2}],
+    "BILI": [{"gender": "Any", "lower_limit": 0.2, "upper_limit": 1.2}],
+    "DBIL": [{"gender": "Any", "lower_limit": 0.0, "upper_limit": 0.3}],
+    "IBIL": [{"gender": "Any", "lower_limit": 0.2, "upper_limit": 0.9}],
+    "SGOT": [
+        {"gender": "Male", "age_min_years": 18, "age_max_years": 120, "lower_limit": 10, "upper_limit": 40},
+        {"gender": "Female", "age_min_years": 18, "age_max_years": 120, "lower_limit": 10, "upper_limit": 35},
+    ],
+    "SGPT": [
+        {"gender": "Male", "age_min_years": 18, "age_max_years": 120, "lower_limit": 10, "upper_limit": 45},
+        {"gender": "Female", "age_min_years": 18, "age_max_years": 120, "lower_limit": 7, "upper_limit": 35},
+    ],
+    "ALP": [{"gender": "Any", "lower_limit": 44, "upper_limit": 147}],
+    "TPROT": [{"gender": "Any", "lower_limit": 6.0, "upper_limit": 8.3}],
+    "ALB": [{"gender": "Any", "lower_limit": 3.5, "upper_limit": 5.0}],
+    "GLOB": [{"gender": "Any", "lower_limit": 2.0, "upper_limit": 3.5}],
+    "AG_RATIO": [{"gender": "Any", "lower_limit": 1.2, "upper_limit": 2.2}],
+    # BIOCHEMISTRY - KFT
+    "UREA": [{"gender": "Any", "lower_limit": 15, "upper_limit": 45}],
+    "BUN": [{"gender": "Any", "lower_limit": 7, "upper_limit": 20}],
+    "CREAT": [
+        {"gender": "Male", "age_min_years": 18, "age_max_years": 120, "lower_limit": 0.7, "upper_limit": 1.3},
+        {"gender": "Female", "age_min_years": 18, "age_max_years": 120, "lower_limit": 0.6, "upper_limit": 1.1},
+    ],
+    "URIC": [
+        {"gender": "Male", "age_min_years": 18, "age_max_years": 120, "lower_limit": 3.5, "upper_limit": 7.2},
+        {"gender": "Female", "age_min_years": 18, "age_max_years": 120, "lower_limit": 2.6, "upper_limit": 6.0},
+    ],
+    # ELECTROLYTES
+    "NA": [{"gender": "Any", "lower_limit": 135, "upper_limit": 145, "critical_low": 120, "critical_high": 160}],
+    "K": [{"gender": "Any", "lower_limit": 3.5, "upper_limit": 5.1, "critical_low": 2.5, "critical_high": 6.5}],
+    "CL": [{"gender": "Any", "lower_limit": 98, "upper_limit": 107}],
+    # ENDOCRINOLOGY / THYROID
+    "T3": [{"gender": "Any", "lower_limit": 0.8, "upper_limit": 2.0}],
+    "T4": [{"gender": "Any", "lower_limit": 5.1, "upper_limit": 14.1}],
+    "TSH": [{"gender": "Any", "lower_limit": 0.4, "upper_limit": 4.5}],
+    # INFLAMMATION
+    "CRP": [{"gender": "Any", "lower_limit": 0, "upper_limit": 6.0}],
+    # URINE NUMERICAL
+    "SP_GR": [{"gender": "Any", "lower_limit": 1.005, "upper_limit": 1.030}],
+    "PH": [{"gender": "Any", "lower_limit": 4.5, "upper_limit": 8.0}],
+}
+
+
+def ensure_default_reference_intervals(db: Session, lab_id: int = 1) -> int:
+    """Non-destructively seed standard adult draft reference intervals for parameters that have none."""
+    params = db.scalars(
+        select(TestParameter).where(TestParameter.lab_id == lab_id)
+    ).all()
+    today = date.today()
+    created = 0
+
+    for param in params:
+        templates = DEFAULT_REFERENCE_INTERVALS.get(param.parameter_code.upper())
+        if not templates:
+            continue
+        has_interval = (
+            db.scalar(
+                select(ReferenceInterval.id)
+                .where(ReferenceInterval.parameter_id == param.id)
+                .limit(1)
+            )
+            is not None
+        )
+        if has_interval:
+            continue
+
+        for row in templates:
+            db.add(
+                ReferenceInterval(
+                    lab_id=lab_id,
+                    parameter_id=param.id,
+                    gender=row.get("gender", "Any"),
+                    age_min_years=row.get("age_min_years"),
+                    age_max_years=row.get("age_max_years"),
+                    sample_type=param.specimen_type,
+                    effective_date=today,
+                    lower_limit=row.get("lower_limit"),
+                    upper_limit=row.get("upper_limit"),
+                    critical_low=row.get("critical_low"),
+                    critical_high=row.get("critical_high"),
+                    text_interval=row.get("text_interval"),
+                    notes=row.get("notes", _TEMPLATE_NOTE),
+                    is_active=True,
+                )
+            )
+            created += 1
+
+    if created:
+        db.commit()
+    return created

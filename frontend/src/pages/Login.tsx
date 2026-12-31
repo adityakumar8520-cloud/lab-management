@@ -57,13 +57,13 @@ export default function Login() {
             />
           )}
           <div className="text-xs font-semibold uppercase tracking-wider text-teal-700">
-            LabPulse LIMS · Staff Portal
+            Staff Portal
           </div>
           <h1 className="mt-1 text-2xl font-bold text-navy-900">
-            {branding?.lab_name ?? "LabPulse Diagnostic Center"}
+            {branding?.lab_name?.trim() || "Laboratory Management System"}
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            {branding?.tagline ?? "Authorized laboratory staff sign in"}
+            {branding?.tagline?.trim() || "Authorized laboratory staff sign in"}
           </p>
         </div>
 

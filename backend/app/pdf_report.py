@@ -1,7 +1,7 @@
 """Professional multi-page pathology PDF report generator using ReportLab.
 
 Clean diagnostic report layout featuring:
-- LabPulse header branding, address, accreditation, and contact line
+- Configurable laboratory header branding, address, accreditation, and contact line (blank when unconfigured)
 - Boxed Patient / Order / Report / Doctor / Sample metadata grid
 - Department-grouped & panel-grouped results table (Parameter | Value | Flag | Unit | Biological Ref. Interval)
 - Clear visual highlighting for Low / High / Critical / Abnormal values
@@ -133,6 +133,9 @@ def _display_value(row: dict[str, Any]) -> str:
 def build_lab_report_pdf(snapshot: dict[str, Any], *, is_draft: bool = False) -> bytes:
     """Render a multi-page A4 pathology report PDF from a structured snapshot dict."""
     buf = io.BytesIO()
+    report_code = snapshot.get("report_code", "")
+    lab_name_meta = (snapshot.get("lab", {}).get("lab_name") or "").strip()
+    pdf_title = f"{lab_name_meta} Report {report_code}".strip() if lab_name_meta else f"Laboratory Report {report_code}".strip()
     doc = SimpleDocTemplate(
         buf,
         pagesize=A4,
@@ -140,7 +143,7 @@ def build_lab_report_pdf(snapshot: dict[str, Any], *, is_draft: bool = False) ->
         rightMargin=14 * mm,
         topMargin=14 * mm,
         bottomMargin=22 * mm,
-        title=f"LabPulse Report {snapshot.get('report_code', '')}",
+        title=pdf_title,
     )
 
     styles = getSampleStyleSheet()

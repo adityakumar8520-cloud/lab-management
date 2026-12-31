@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .catalogue_seed import ensure_test_catalogue
+from .catalogue_seed import ensure_default_reference_intervals, ensure_test_catalogue
 from .database import Base, SessionLocal, engine
 from .db_migrations import ensure_schema_columns
 from .models import Doctor, LabSetting, Order, Patient, PatientVisit, StaffUser
@@ -162,6 +162,7 @@ def ensure_stage1_bootstrap(db: Session) -> None:
 
     db.commit()
     ensure_test_catalogue(db, lab_id=setting.id)
+    ensure_default_reference_intervals(db, lab_id=setting.id)
 
 
 def seed() -> None:
