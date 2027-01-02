@@ -52,6 +52,12 @@ def _get_or_create_lab_setting(db: Session, lab_id: int = 1) -> LabSetting:
             default_signatory_reg_no=None,
             default_signatory_signature_data_url=None,
             show_patient_phone_on_report=True,
+            report_accent_color="#0f766e",
+            report_header_style="classic",
+            letterhead_top_margin_mm=14.0,
+            show_qr_code_on_report=True,
+            show_specimen_on_report=True,
+            public_base_url=None,
         )
         db.add(setting)
         db.commit()
@@ -117,6 +123,9 @@ def preview_branding_report_pdf(
     now = datetime.now().isoformat()
     snapshot = {
         "report_code": "PREVIEW-000001",
+        "qr_url": (
+            f"{(lab.public_base_url or 'http://127.0.0.1:5173').strip().rstrip('/')}/r/preview-sample-token"
+        ),
         "generated_at": now,
         "approved_at": None,
         "approved_by_name": lab.default_signatory_name,
@@ -144,6 +153,12 @@ def preview_branding_report_pdf(
             "default_signatory_reg_no": lab.default_signatory_reg_no,
             "default_signatory_signature_data_url": lab.default_signatory_signature_data_url,
             "show_patient_phone_on_report": lab.show_patient_phone_on_report,
+            "report_accent_color": lab.report_accent_color or "#0f766e",
+            "report_header_style": lab.report_header_style or "classic",
+            "letterhead_top_margin_mm": lab.letterhead_top_margin_mm or 14.0,
+            "show_qr_code_on_report": lab.show_qr_code_on_report,
+            "show_specimen_on_report": lab.show_specimen_on_report,
+            "public_base_url": lab.public_base_url,
         },
         "patient": {
             "code": "P-PREVIEW",

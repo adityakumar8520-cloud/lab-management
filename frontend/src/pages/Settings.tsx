@@ -134,6 +134,12 @@ export default function Settings() {
         default_signatory_signature_data_url:
           settings.default_signatory_signature_data_url,
         show_patient_phone_on_report: settings.show_patient_phone_on_report,
+        report_accent_color: settings.report_accent_color ?? "#0f766e",
+        report_header_style: settings.report_header_style ?? "classic",
+        letterhead_top_margin_mm: settings.letterhead_top_margin_mm ?? 14,
+        show_qr_code_on_report: settings.show_qr_code_on_report ?? true,
+        show_specimen_on_report: settings.show_specimen_on_report ?? true,
+        public_base_url: settings.public_base_url ?? null,
       });
       setSettings(updated);
       setMessage("Laboratory profile, branding, and authorized signatory saved.");
@@ -469,6 +475,136 @@ export default function Settings() {
                   </div>
                 )}
               </div>
+            </div>
+          </div>
+
+          {/* Phase 4: Report Layout & QR Online Viewing Customization */}
+          <div className="border-t border-slate-200 pt-5">
+            <h2 className="text-base font-bold text-navy-900">
+              Report Customization &amp; Online QR Code
+            </h2>
+            <p className="mb-4 text-xs text-slate-500">
+              Customize report appearance, pre-printed letterhead spacing, and unique per-patient QR verification links.
+            </p>
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  Header Layout Style
+                </label>
+                <select
+                  disabled={!isAdmin}
+                  value={settings.report_header_style ?? "classic"}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      report_header_style: e.target.value as
+                        | "classic"
+                        | "centered"
+                        | "minimal"
+                        | "preprinted",
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-50"
+                >
+                  <option value="classic">Classic (Logo Left + Details)</option>
+                  <option value="centered">Centered Letterhead</option>
+                  <option value="minimal">Minimal (Compact Name &amp; Address)</option>
+                  <option value="preprinted">Pre-Printed Stationery (Blank Header)</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  Brand Accent Color
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="color"
+                    disabled={!isAdmin}
+                    value={settings.report_accent_color ?? "#0f766e"}
+                    onChange={(e) =>
+                      setSettings({ ...settings, report_accent_color: e.target.value })
+                    }
+                    className="h-9 w-12 cursor-pointer rounded border border-slate-300 p-0.5 disabled:opacity-50"
+                  />
+                  <input
+                    type="text"
+                    disabled={!isAdmin}
+                    value={settings.report_accent_color ?? "#0f766e"}
+                    onChange={(e) =>
+                      setSettings({ ...settings, report_accent_color: e.target.value })
+                    }
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm disabled:bg-slate-50"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  Top Margin (mm)
+                </label>
+                <input
+                  type="number"
+                  min={8}
+                  max={60}
+                  step={1}
+                  disabled={!isAdmin}
+                  value={settings.letterhead_top_margin_mm ?? 14}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      letterhead_top_margin_mm: Number(e.target.value) || 14,
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-50"
+                />
+              </div>
+              <div className="sm:col-span-2 lg:col-span-3">
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  Public Base URL (for QR Code Online Report Links)
+                </label>
+                <input
+                  type="text"
+                  disabled={!isAdmin}
+                  value={settings.public_base_url ?? ""}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      public_base_url: e.target.value || null,
+                    })
+                  }
+                  placeholder="e.g. https://reports.yourlab.com (leave blank for local http://127.0.0.1:5173)"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-50"
+                />
+              </div>
+            </div>
+            <div className="mt-4 flex flex-wrap gap-6 text-xs text-slate-700">
+              <label className="inline-flex cursor-pointer items-center gap-2 font-medium">
+                <input
+                  type="checkbox"
+                  disabled={!isAdmin}
+                  checked={settings.show_qr_code_on_report ?? true}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      show_qr_code_on_report: e.target.checked,
+                    })
+                  }
+                />
+                Show unique QR code on PDF reports
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-2 font-medium">
+                <input
+                  type="checkbox"
+                  disabled={!isAdmin}
+                  checked={settings.show_specimen_on_report ?? true}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      show_specimen_on_report: e.target.checked,
+                    })
+                  }
+                />
+                Show Sample ID &amp; collection date on report
+              </label>
             </div>
           </div>
 

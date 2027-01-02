@@ -7,6 +7,7 @@ import {
   ArrowLeft,
   CheckCircle2,
   Download,
+  ExternalLink,
   FileText,
   History,
   Loader2,
@@ -18,6 +19,7 @@ import {
 } from "lucide-react";
 import { api, ApiError } from "../api/client";
 import Layout from "../components/Layout";
+import ResultImageUploadPanel from "../components/ResultImageUploadPanel";
 import { useAuth } from "../context/AuthContext";
 import type {
   ResultOrderSheet,
@@ -762,6 +764,33 @@ export default function Results() {
               </div>
             )}
 
+            {/* Phase 4: Direct Image-to-Result Upload & AI Double-Check Verification */}
+            <ResultImageUploadPanel
+              orderId={sheet.order_id}
+              canEdit={canEnter}
+              onApplyExtracted={(items) => {
+                setDraftValues((prev) => {
+                  const next = { ...prev };
+                  for (const item of items) {
+                    const param = sheet.parameters.find(
+                      (p) => p.parameter_id === item.parameter_id
+                    );
+                    if (!param) continue;
+                    const k = rowKey(param);
+                    if (item.value_numeric !== null && item.value_numeric !== undefined) {
+                      next[k] = String(item.value_numeric);
+                    } else if (item.value_text) {
+                      next[k] = item.value_text;
+                    }
+                  }
+                  return next;
+                });
+                setNotice(
+                  "Applied extracted values from image — please review and click Save before approving."
+                );
+              }}
+            />
+
             {/* Preserved Generated Report Versions */}
             {sheet.generated_reports.length > 0 && (
               <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
@@ -782,16 +811,29 @@ export default function Results() {
                         · Approved by {rep.approved_by_name ?? "—"} on{" "}
                         {formatDateTime(rep.approved_at)}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void api.downloadReportVersionPdf(rep.id, rep.pdf_filename)
-                        }
-                        className="inline-flex items-center gap-1 rounded border border-teal-600 bg-white px-2.5 py-1 font-semibold text-teal-700 hover:bg-teal-50"
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        Download v{rep.version}
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {rep.share_token && (
+                          <a
+                            href={`/r/${rep.share_token}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 rounded border border-sky-600 bg-white px-2.5 py-1 font-semibold text-sky-700 hover:bg-sky-50"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                            Online QR Link
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void api.downloadReportVersionPdf(rep.id, rep.pdf_filename)
+                          }
+                          className="inline-flex items-center gap-1 rounded border border-teal-600 bg-white px-2.5 py-1 font-semibold text-teal-700 hover:bg-teal-50"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          Download v{rep.version}
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>

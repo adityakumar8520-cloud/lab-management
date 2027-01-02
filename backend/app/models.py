@@ -82,6 +82,15 @@ class LabSetting(Base):
     default_signatory_reg_no: Mapped[Optional[str]] = mapped_column(String(100))
     default_signatory_signature_data_url: Mapped[Optional[str]] = mapped_column(Text)
     show_patient_phone_on_report: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Phase 4: Report customization & QR online report viewing
+    report_accent_color: Mapped[str] = mapped_column(String(20), default="#0f766e")
+    report_header_style: Mapped[str] = mapped_column(
+        String(20), default="classic"
+    )  # classic | centered | minimal | preprinted
+    letterhead_top_margin_mm: Mapped[float] = mapped_column(Float, default=14.0)
+    show_qr_code_on_report: Mapped[bool] = mapped_column(Boolean, default=True)
+    show_specimen_on_report: Mapped[bool] = mapped_column(Boolean, default=True)
+    public_base_url: Mapped[Optional[str]] = mapped_column(String(200))
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.now, onupdate=datetime.now
     )
@@ -521,6 +530,7 @@ class GeneratedReport(Base):
     order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), index=True)
     report_code: Mapped[str] = mapped_column(String(30), index=True)
     version: Mapped[int] = mapped_column(Integer, default=1)
+    share_token: Mapped[Optional[str]] = mapped_column(String(64), unique=True, index=True)
     snapshot_json: Mapped[str] = mapped_column(Text)
     pdf_filename: Mapped[str] = mapped_column(String(160))
     approved_by_name: Mapped[Optional[str]] = mapped_column(String(120))
@@ -529,3 +539,32 @@ class GeneratedReport(Base):
     generated_by_id: Mapped[Optional[int]] = mapped_column(ForeignKey("staff_users.id"))
     generated_by_name: Mapped[str] = mapped_column(String(120))
     generated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
+
+
+class ReportSourceUpload(Base):
+    """Source image uploaded from phone/laptop for direct result entry & AI double-check."""
+
+    __tablename__ = "report_source_uploads"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    lab_id: Mapped[int] = mapped_column(Integer, default=1, index=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), index=True)
+    filename: Mapped[str] = mapped_column(String(180))
+    content_type: Mapped[str] = mapped_column(String(60))
+    file_size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    image_data_url: Mapped[str] = mapped_column(Text)
+    extraction_status: Mapped[str] = mapped_column(
+        String(32), default="pending", index=True
+    )  # pending | extracted | manual_review_required | verified | mismatch
+    verification_mode: Mapped[str] = mapped_column(
+        String(32), default="manual_review_required"
+    )  # gemini_vision | manual_review_required
+    extracted_json: Mapped[Optional[str]] = mapped_column(Text)
+    verification_json: Mapped[Optional[str]] = mapped_column(Text)
+    notes: Mapped[Optional[str]] = mapped_column(String(500))
+    uploaded_by_id: Mapped[Optional[int]] = mapped_column(ForeignKey("staff_users.id"))
+    uploaded_by_name: Mapped[str] = mapped_column(String(120))
+    verified_by_id: Mapped[Optional[int]] = mapped_column(ForeignKey("staff_users.id"))
+    verified_by_name: Mapped[Optional[str]] = mapped_column(String(120))
+    verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)

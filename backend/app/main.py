@@ -13,7 +13,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from . import models  # noqa: F401  (importing registers the tables with SQLAlchemy)
 from .database import Base, SessionLocal, engine
 from .db_migrations import ensure_schema_columns
-from .routers import auth, dashboard, doctors, orders, patients, results, samples, settings, staff, tests
+from .routers import (
+    auth,
+    dashboard,
+    doctors,
+    orders,
+    patients,
+    public_reports,
+    results,
+    samples,
+    settings,
+    staff,
+    tests,
+)
 from .seed import ensure_stage1_bootstrap
 
 
@@ -52,6 +64,7 @@ app.include_router(tests.router)
 app.include_router(orders.router)
 app.include_router(samples.router)
 app.include_router(results.router)
+app.include_router(public_reports.router)
 app.include_router(staff.router)
 app.include_router(settings.router)
 

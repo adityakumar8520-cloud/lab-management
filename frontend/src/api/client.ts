@@ -552,4 +552,48 @@ export const api = {
     request<BackupResponse>("/settings/backup", { method: "POST" }),
   listAuditLogs: (limit = 50) =>
     request<AuditLogItem[]>(`/settings/audit-logs?limit=${limit}`),
+
+  // Phase 4: Public QR Online Report Viewer
+  getPublicReport: async (token: string) => {
+    const res = await fetch(`${BASE_URL}/public/reports/${encodeURIComponent(token)}`);
+    if (!res.ok) {
+      throw new ApiError("Verified report not found for this QR code.", res.status);
+    }
+    return res.json() as Promise<import("../types").PublicReportView>;
+  },
+  getPublicReportPdfUrl: (token: string) =>
+    `${BASE_URL}/public/reports/${encodeURIComponent(token)}/pdf`,
+
+  // Phase 4: Direct Image-to-Result Upload & AI Double-Check Verification
+  listOrderUploads: (orderId: number) =>
+    request<import("../types").ReportSourceUpload[]>(`/results/orders/${orderId}/uploads`),
+  uploadOrderSourceImage: async (orderId: number, file: File) => {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("Could not read selected image file."));
+      reader.readAsDataURL(file);
+    });
+    return request<import("../types").ReportSourceUpload>(
+      `/results/orders/${orderId}/uploads`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          filename: file.name || "source_image.jpg",
+          content_type: file.type || null,
+          image_data_url: dataUrl,
+        }),
+      }
+    );
+  },
+  verifyOrderUpload: (orderId: number, uploadId: number) =>
+    request<import("../types").ReportSourceUpload>(
+      `/results/orders/${orderId}/uploads/${uploadId}/verify`,
+      { method: "POST" }
+    ),
+  confirmManualOrderUpload: (orderId: number, uploadId: number, notes?: string) =>
+    request<import("../types").ReportSourceUpload>(
+      `/results/orders/${orderId}/uploads/${uploadId}/confirm-manual`,
+      { method: "POST", body: JSON.stringify({ notes: notes || null }) }
+    ),
 };

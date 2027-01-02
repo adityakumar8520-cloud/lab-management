@@ -16,6 +16,8 @@ import io
 from datetime import datetime
 from typing import Any
 
+from reportlab.graphics.barcode.qr import QrCodeWidget
+from reportlab.graphics.shapes import Drawing
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
@@ -130,30 +132,69 @@ def _display_value(row: dict[str, Any]) -> str:
     return "Pending"
 
 
+def _resolve_accent_color(hex_value: Any):
+    if isinstance(hex_value, str):
+        v = hex_value.strip()
+        if len(v) == 7 and v.startswith("#") and all(c in "0123456789abcdefABCDEF" for c in v[1:]):
+            try:
+                return colors.HexColor(v)
+            except Exception:
+                pass
+    return TEAL
+
+
+def _make_qr_drawing(url: str, size_mm: float = 20.0) -> Drawing:
+    """Create a crisp vector QR code Drawing pointing to the unique report verification URL."""
+    qr = QrCodeWidget(url)
+    bounds = qr.getBounds()
+    w = bounds[2] - bounds[0]
+    h = bounds[3] - bounds[1]
+    size_pt = size_mm * mm
+    drawing = Drawing(
+        size_pt,
+        size_pt,
+        transform=[size_pt / w, 0, 0, size_pt / h, 0, 0],
+    )
+    drawing.add(qr)
+    return drawing
+
+
 def build_lab_report_pdf(snapshot: dict[str, Any], *, is_draft: bool = False) -> bytes:
     """Render a multi-page A4 pathology report PDF from a structured snapshot dict."""
+    lab = snapshot.get("lab", {})
+    accent = _resolve_accent_color(lab.get("report_accent_color"))
+    header_style = (lab.get("report_header_style") or "classic").strip().lower()
+    try:
+        top_margin_val = float(lab.get("letterhead_top_margin_mm") or 14.0)
+    except (TypeError, ValueError):
+        top_margin_val = 14.0
+    top_margin_val = max(8.0, min(60.0, top_margin_val))
+
     buf = io.BytesIO()
     report_code = snapshot.get("report_code", "")
-    lab_name_meta = (snapshot.get("lab", {}).get("lab_name") or "").strip()
+    lab_name_meta = (lab.get("lab_name") or "").strip()
     pdf_title = f"{lab_name_meta} Report {report_code}".strip() if lab_name_meta else f"Laboratory Report {report_code}".strip()
     doc = SimpleDocTemplate(
         buf,
         pagesize=A4,
         leftMargin=14 * mm,
         rightMargin=14 * mm,
-        topMargin=14 * mm,
+        topMargin=top_margin_val * mm,
         bottomMargin=22 * mm,
         title=pdf_title,
     )
 
     styles = getSampleStyleSheet()
+    is_centered = header_style == "centered"
+    text_align = 1 if is_centered else 0
     lab_name_style = ParagraphStyle(
         "LabName",
         parent=styles["Heading1"],
         fontName="Helvetica-Bold",
-        fontSize=18,
-        leading=21,
+        fontSize=15 if header_style == "minimal" else 18,
+        leading=18 if header_style == "minimal" else 21,
         textColor=NAVY,
+        alignment=text_align,
         spaceAfter=1,
     )
     tagline_style = ParagraphStyle(
@@ -162,7 +203,8 @@ def build_lab_report_pdf(snapshot: dict[str, Any], *, is_draft: bool = False) ->
         fontName="Helvetica-Bold",
         fontSize=8.5,
         leading=11,
-        textColor=TEAL,
+        textColor=accent,
+        alignment=text_align,
     )
     meta_small = ParagraphStyle(
         "MetaSmall",
@@ -171,6 +213,11 @@ def build_lab_report_pdf(snapshot: dict[str, Any], *, is_draft: bool = False) ->
         fontSize=7.8,
         leading=10.5,
         textColor=SLATE_TEXT,
+    )
+    meta_header_small = ParagraphStyle(
+        "MetaHeaderSmall",
+        parent=meta_small,
+        alignment=text_align,
     )
     cell_style = ParagraphStyle(
         "Cell",
@@ -203,7 +250,7 @@ def build_lab_report_pdf(snapshot: dict[str, Any], *, is_draft: bool = False) ->
 
     story: list[Any] = []
 
-    # 1. Header Banner (completely configurable — blank when unconfigured)
+    # 1. Header Banner (completely configurable — blank when unconfigured or preprinted)
     logo_stream = _decode_logo(lab.get("logo_data_url"))
     addr_parts = [
         p.strip()
@@ -225,16 +272,32 @@ def build_lab_report_pdf(snapshot: dict[str, Any], *, is_draft: bool = False) ->
     left_header: list[Any] = []
     if lab_name:
         left_header.append(Paragraph(lab_name, lab_name_style))
-    if tagline:
+    if tagline and header_style != "minimal":
         left_header.append(Paragraph(tagline, tagline_style))
     if full_address:
-        left_header.append(Paragraph(full_address, meta_small))
+        left_header.append(Paragraph(full_address, meta_header_small))
     if contact_parts:
-        left_header.append(Paragraph("  |  ".join(contact_parts), meta_small))
-    if reg_parts:
-        left_header.append(Paragraph("  |  ".join(reg_parts), meta_small))
+        left_header.append(Paragraph("  |  ".join(contact_parts), meta_header_small))
+    if reg_parts and header_style != "minimal":
+        left_header.append(Paragraph("  |  ".join(reg_parts), meta_header_small))
 
-    if logo_stream is not None and left_header:
+    if header_style == "preprinted":
+        # Reserve clean space for pre-printed stationery letterhead.
+        story.append(Spacer(1, 10 * mm))
+    elif is_centered:
+        if logo_stream is not None:
+            try:
+                logo_img = Image(logo_stream, width=20 * mm, height=20 * mm, kind="proportional")
+                logo_img.hAlign = "CENTER"
+                story.append(logo_img)
+                story.append(Spacer(1, 2))
+            except Exception:
+                pass
+        if left_header:
+            story.extend(left_header)
+        else:
+            story.append(Spacer(1, 14 * mm))
+    elif logo_stream is not None and left_header:
         try:
             logo_img = Image(logo_stream, width=22 * mm, height=22 * mm, kind="proportional")
             header_tbl = Table([[logo_img, left_header]], colWidths=[26 * mm, 156 * mm])
@@ -264,7 +327,7 @@ def build_lab_report_pdf(snapshot: dict[str, Any], *, is_draft: bool = False) ->
         # Clean blank letterhead area when no laboratory branding is configured.
         story.append(Spacer(1, 18 * mm))
 
-    story.append(HRFlowable(width="100%", thickness=2, color=TEAL, spaceBefore=2, spaceAfter=6))
+    story.append(HRFlowable(width="100%", thickness=2, color=accent, spaceBefore=2, spaceAfter=6))
 
     if is_draft:
         draft_banner = Table(
@@ -289,6 +352,7 @@ def build_lab_report_pdf(snapshot: dict[str, Any], *, is_draft: bool = False) ->
     age_sex = f"{patient.get('age') if patient.get('age') is not None else '—'} Yrs / {patient.get('gender', '—')}"
     sample_codes = ", ".join(order.get("sample_codes") or []) or "—"
 
+    show_specimen = lab.get("show_specimen_on_report", True)
     meta_rows = [
         [
             Paragraph("<b>Patient Name</b>", meta_small),
@@ -305,14 +369,14 @@ def build_lab_report_pdf(snapshot: dict[str, Any], *, is_draft: bool = False) ->
         [
             Paragraph("<b>Age / Sex</b>", meta_small),
             Paragraph(age_sex, cell_style),
-            Paragraph("<b>Sample ID(s)</b>", meta_small),
-            Paragraph(sample_codes, cell_style),
+            Paragraph("<b>Sample ID(s)</b>" if show_specimen else "<b>Report Status</b>", meta_small),
+            Paragraph(sample_codes if show_specimen else ("Provisional" if is_draft else "Verified"), cell_style),
         ],
         [
             Paragraph("<b>Referring Doctor</b>", meta_small),
             Paragraph(str(order.get("referring_doctor", "Walk-in / Self-referred")), cell_style),
-            Paragraph("<b>Collection Date</b>", meta_small),
-            Paragraph(_fmt_dt(order.get("collection_date")), cell_style),
+            Paragraph("<b>Collection Date</b>" if show_specimen else "<b>Order Date</b>", meta_small),
+            Paragraph(_fmt_dt(order.get("collection_date")) if show_specimen else generated_str, cell_style),
         ],
         [
             Paragraph("<b>Phone</b>", meta_small),
@@ -541,15 +605,44 @@ def build_lab_report_pdf(snapshot: dict[str, Any], *, is_draft: bool = False) ->
         # Leave signatory block cleanly blank when unconfigured.
         right_cell_items.append(Spacer(1, 8 * mm))
 
-    sig_table = Table(
-        [
+    show_qr = bool(lab.get("show_qr_code_on_report", True))
+    qr_url = (snapshot.get("qr_url") or "").strip()
+    center_cell: list[Any] = []
+    if show_qr and qr_url and not is_draft:
+        try:
+            qr_drawing = _make_qr_drawing(qr_url, size_mm=19.0)
+            qr_drawing.hAlign = "CENTER"
+            center_cell.append(qr_drawing)
+            center_cell.append(
+                Paragraph(
+                    "Scan to verify /<br/>view online report",
+                    ParagraphStyle("QrCaption", parent=meta_small, fontSize=6.8, leading=8.5, alignment=1),
+                )
+            )
+        except Exception:
+            center_cell.append(Spacer(1, 10 * mm))
+
+    if center_cell:
+        sig_table = Table(
             [
-                Paragraph("Checked By<br/><br/>______________________<br/>Lab Technician", meta_small),
-                right_cell_items,
-            ]
-        ],
-        colWidths=[91 * mm, 91 * mm],
-    )
+                [
+                    Paragraph("Checked By<br/><br/>______________________<br/>Lab Technician", meta_small),
+                    center_cell,
+                    right_cell_items,
+                ]
+            ],
+            colWidths=[65 * mm, 52 * mm, 65 * mm],
+        )
+    else:
+        sig_table = Table(
+            [
+                [
+                    Paragraph("Checked By<br/><br/>______________________<br/>Lab Technician", meta_small),
+                    right_cell_items,
+                ]
+            ],
+            colWidths=[91 * mm, 91 * mm],
+        )
     sig_table.setStyle(
         TableStyle(
             [

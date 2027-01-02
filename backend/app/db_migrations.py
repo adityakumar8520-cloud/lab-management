@@ -19,6 +19,15 @@ REQUIRED_COLUMNS = {
         ("default_signatory_qualification", "VARCHAR(120)"),
         ("default_signatory_reg_no", "VARCHAR(100)"),
         ("default_signatory_signature_data_url", "TEXT"),
+        ("report_accent_color", "VARCHAR(20) DEFAULT '#0f766e'"),
+        ("report_header_style", "VARCHAR(20) DEFAULT 'classic'"),
+        ("letterhead_top_margin_mm", "FLOAT DEFAULT 14.0"),
+        ("show_qr_code_on_report", "BOOLEAN DEFAULT 1"),
+        ("show_specimen_on_report", "BOOLEAN DEFAULT 1"),
+        ("public_base_url", "VARCHAR(200)"),
+    ],
+    "generated_reports": [
+        ("share_token", "VARCHAR(64)"),
     ],
     "reference_intervals": [
         ("sample_type", "VARCHAR(80)"),

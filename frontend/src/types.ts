@@ -278,6 +278,12 @@ export interface LabSetting {
   default_signatory_reg_no: string | null;
   default_signatory_signature_data_url: string | null;
   show_patient_phone_on_report: boolean;
+  report_accent_color?: string;
+  report_header_style?: "classic" | "centered" | "minimal" | "preprinted";
+  letterhead_top_margin_mm?: number;
+  show_qr_code_on_report?: boolean;
+  show_specimen_on_report?: boolean;
+  public_base_url?: string | null;
   updated_at: string;
 }
 
@@ -303,6 +309,12 @@ export interface LabSettingUpdatePayload {
   default_signatory_reg_no?: string | null;
   default_signatory_signature_data_url?: string | null;
   show_patient_phone_on_report?: boolean;
+  report_accent_color?: string;
+  report_header_style?: "classic" | "centered" | "minimal" | "preprinted";
+  letterhead_top_margin_mm?: number;
+  show_qr_code_on_report?: boolean;
+  show_specimen_on_report?: boolean;
+  public_base_url?: string | null;
 }
 
 export interface BackupFileItem {
@@ -605,12 +617,107 @@ export interface GeneratedReportMeta {
   order_id: number;
   report_code: string;
   version: number;
+  share_token?: string | null;
+  qr_url?: string | null;
   pdf_filename: string;
   approved_by_name: string | null;
   approved_by_designation: string | null;
   approved_at: string | null;
   generated_by_name: string;
   generated_at: string;
+}
+
+export interface ReportSourceUpload {
+  id: number;
+  order_id: number;
+  filename: string;
+  content_type: string;
+  file_size_bytes: number;
+  image_data_url: string;
+  extraction_status: "pending" | "extracted" | "manual_review_required" | "verified" | "mismatch";
+  verification_mode: "gemini_vision" | "manual_review_required";
+  extracted: Array<{
+    parameter_id: number;
+    parameter_code?: string;
+    parameter_name?: string;
+    value_numeric?: number | null;
+    value_text?: string | null;
+    unit_seen?: string | null;
+    confidence?: string | null;
+  }>;
+  verification: {
+    verification_mode: string;
+    status: string;
+    summary: string;
+    mismatches_count: number;
+    checks: Array<{
+      parameter_id?: number;
+      parameter_code?: string;
+      parameter_name?: string;
+      entered_value?: string;
+      image_value?: string | null;
+      status: string;
+      note?: string;
+    }>;
+  } | null;
+  notes: string | null;
+  uploaded_by_name: string;
+  verified_by_name: string | null;
+  verified_at: string | null;
+  created_at: string | null;
+}
+
+export interface PublicReportView {
+  verified: boolean;
+  report_code: string;
+  version: number;
+  share_token: string;
+  generated_at: string | null;
+  approved_at: string | null;
+  approved_by_name: string | null;
+  approved_by_qualification: string | null;
+  approved_by_designation: string | null;
+  lab: {
+    lab_name: string;
+    tagline: string | null;
+    address: string | null;
+    city: string | null;
+    state: string | null;
+    pin_code: string | null;
+    phone: string | null;
+    email: string | null;
+    website: string | null;
+    registration_number: string | null;
+    accreditation_info: string | null;
+    logo_data_url: string | null;
+    report_accent_color: string;
+    report_disclaimer: string | null;
+    report_footer_note: string | null;
+  };
+  patient: {
+    code: string;
+    name: string;
+    age: number | null;
+    gender: string;
+    phone: string | null;
+  };
+  order: {
+    order_code: string;
+    referring_doctor: string;
+    sample_codes: string[];
+    collection_date: string | null;
+  };
+  parameters: Array<{
+    department?: string;
+    test_name?: string;
+    group_name?: string | null;
+    parameter_name: string;
+    value_numeric: number | null;
+    value_text: string | null;
+    unit: string | null;
+    reference_text: string | null;
+    flag: string | null;
+  }>;
 }
 
 export interface ResultOrderSheet {

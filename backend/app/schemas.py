@@ -473,6 +473,12 @@ class LabSettingRead(BaseModel):
     default_signatory_reg_no: Optional[str] = None
     default_signatory_signature_data_url: Optional[str] = None
     show_patient_phone_on_report: bool
+    report_accent_color: str = "#0f766e"
+    report_header_style: str = "classic"
+    letterhead_top_margin_mm: float = 14.0
+    show_qr_code_on_report: bool = True
+    show_specimen_on_report: bool = True
+    public_base_url: Optional[str] = None
     updated_at: datetime
 
     model_config = {"from_attributes": True}
@@ -500,6 +506,32 @@ class LabSettingUpdate(BaseModel):
     default_signatory_reg_no: Optional[str] = Field(default=None, max_length=100)
     default_signatory_signature_data_url: Optional[str] = None
     show_patient_phone_on_report: Optional[bool] = None
+    report_accent_color: Optional[str] = Field(default=None, max_length=20)
+    report_header_style: Optional[str] = Field(default=None, max_length=20)
+    letterhead_top_margin_mm: Optional[float] = Field(default=None, ge=8.0, le=60.0)
+    show_qr_code_on_report: Optional[bool] = None
+    show_specimen_on_report: Optional[bool] = None
+    public_base_url: Optional[str] = Field(default=None, max_length=200)
+
+    @field_validator("report_accent_color")
+    @classmethod
+    def validate_accent_color(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or value == "":
+            return None
+        v = value.strip()
+        if not (len(v) == 7 and v.startswith("#") and all(c in "0123456789abcdefABCDEF" for c in v[1:])):
+            raise ValueError("Accent color must be a valid 6-digit hex color (e.g. #0f766e).")
+        return v.lower()
+
+    @field_validator("report_header_style")
+    @classmethod
+    def validate_header_style(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or value == "":
+            return None
+        v = value.strip().lower()
+        if v not in ("classic", "centered", "minimal", "preprinted"):
+            raise ValueError("Header style must be classic, centered, minimal, or preprinted.")
+        return v
 
     @field_validator("logo_data_url", "default_signatory_signature_data_url")
     @classmethod
@@ -986,6 +1018,8 @@ class GeneratedReportMeta(BaseModel):
     order_id: int
     report_code: str
     version: int
+    share_token: Optional[str] = None
+    qr_url: Optional[str] = None
     pdf_filename: str
     approved_by_name: Optional[str]
     approved_by_designation: Optional[str]

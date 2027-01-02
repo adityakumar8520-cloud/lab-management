@@ -8,6 +8,7 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
+from pydantic import BaseModel
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
@@ -20,6 +21,7 @@ from ..models import (
     Patient,
     PatientVisit,
     ReferenceInterval,
+    ReportSourceUpload,
     ResultAuditEntry,
     ResultEntry,
     Sample,
@@ -27,7 +29,13 @@ from ..models import (
     Test,
     TestParameter,
 )
+from ..ocr_verify import (
+    extract_results_from_image,
+    validate_and_encode_image,
+    verify_results_against_image,
+)
 from ..pdf_report import build_lab_report_pdf
+from .public_reports import build_qr_url, generate_share_token
 from ..schemas import (
     ApproveReportRequest,
     GeneratedReportMeta,
@@ -304,19 +312,19 @@ def _build_report_snapshot(
         "generated_at": datetime.now().isoformat(),
         "approved_at": order.approved_at.isoformat() if order.approved_at else None,
         "approved_by_name": (
-            lab.default_signatory_name
-            if lab and lab.default_signatory_name
-            else (approver.full_name if approver else None)
+            lab.default_signatory_name.strip()
+            if lab and lab.default_signatory_name and lab.default_signatory_name.strip()
+            else None
         ),
         "approved_by_qualification": (
-            lab.default_signatory_qualification
-            if lab and lab.default_signatory_qualification
-            else (approver.qualification if approver else None)
+            lab.default_signatory_qualification.strip()
+            if lab and lab.default_signatory_qualification and lab.default_signatory_qualification.strip()
+            else None
         ),
         "approved_by_designation": (
-            lab.default_signatory_designation
-            if lab and lab.default_signatory_designation
-            else (approver.designation if approver else None)
+            lab.default_signatory_designation.strip()
+            if lab and lab.default_signatory_designation and lab.default_signatory_designation.strip()
+            else None
         ),
         "lab": {
             "lab_name": lab.lab_name if lab else "",
@@ -342,6 +350,12 @@ def _build_report_snapshot(
                 lab.default_signatory_signature_data_url if lab else None
             ),
             "show_patient_phone_on_report": lab.show_patient_phone_on_report if lab else True,
+            "report_accent_color": (lab.report_accent_color if lab and lab.report_accent_color else "#0f766e"),
+            "report_header_style": (lab.report_header_style if lab and lab.report_header_style else "classic"),
+            "letterhead_top_margin_mm": (lab.letterhead_top_margin_mm if lab and lab.letterhead_top_margin_mm else 14.0),
+            "show_qr_code_on_report": (lab.show_qr_code_on_report if lab else True),
+            "show_specimen_on_report": (lab.show_specimen_on_report if lab else True),
+            "public_base_url": (lab.public_base_url if lab else None),
         },
         "patient": {
             "code": order.patient.patient_code,
@@ -505,6 +519,7 @@ def get_order_result_sheet(
         if approver:
             approver_name = approver.full_name
 
+    lab = db.get(LabSetting, order.lab_id)
     return ResultOrderSheet(
         order_id=order.id,
         order_code=order.order_code,
@@ -529,7 +544,23 @@ def get_order_result_sheet(
         created_at=order.created_at,
         parameters=parameters,
         audit_history=[ResultAuditItem.model_validate(a) for a in audits],
-        generated_reports=[GeneratedReportMeta.model_validate(r) for r in reports],
+        generated_reports=[
+            GeneratedReportMeta(
+                id=r.id,
+                order_id=r.order_id,
+                report_code=r.report_code,
+                version=r.version,
+                share_token=r.share_token,
+                qr_url=build_qr_url(r.share_token, lab.public_base_url if lab else None),
+                pdf_filename=r.pdf_filename,
+                approved_by_name=r.approved_by_name,
+                approved_by_designation=r.approved_by_designation,
+                approved_at=r.approved_at,
+                generated_by_name=r.generated_by_name,
+                generated_at=r.generated_at,
+            )
+            for r in reports
+        ],
     )
 
 
@@ -782,16 +813,22 @@ def approve_and_generate_report(
     report_code = order.report_code or order.order_code
 
     snapshot = _build_report_snapshot(db, order, current_user)
+    share_token = generate_share_token()
+    lab = db.get(LabSetting, order.lab_id)
+    snapshot["share_token"] = share_token
+    snapshot["qr_url"] = build_qr_url(share_token, lab.public_base_url if lab else None)
+
     filename = f"{report_code}_v{next_version}.pdf"
     gen = GeneratedReport(
         lab_id=order.lab_id,
         order_id=order.id,
         report_code=report_code,
         version=next_version,
+        share_token=share_token,
         snapshot_json=json.dumps(snapshot, default=str),
         pdf_filename=filename,
-        approved_by_name=current_user.full_name,
-        approved_by_designation=current_user.designation or current_user.qualification or current_user.role.title(),
+        approved_by_name=snapshot.get("approved_by_name") or "",
+        approved_by_designation=snapshot.get("approved_by_designation"),
         approved_at=now,
         generated_by_id=current_user.id,
         generated_by_name=current_user.full_name,
@@ -830,6 +867,15 @@ def download_order_pdf(
 
     if latest_report is not None:
         snapshot = json.loads(latest_report.snapshot_json)
+        if not latest_report.share_token:
+            latest_report.share_token = generate_share_token()
+            db.commit()
+        if not snapshot.get("qr_url"):
+            lab = db.get(LabSetting, order.lab_id)
+            snapshot["share_token"] = latest_report.share_token
+            snapshot["qr_url"] = build_qr_url(
+                latest_report.share_token, lab.public_base_url if lab else None
+            )
         pdf_bytes = build_lab_report_pdf(snapshot, is_draft=False)
         filename = latest_report.pdf_filename
     else:
@@ -859,9 +905,227 @@ def download_generated_report_version(
             status_code=status.HTTP_404_NOT_FOUND, detail="Generated report not found."
         )
     snapshot = json.loads(report.snapshot_json)
+    if not report.share_token:
+        report.share_token = generate_share_token()
+        db.commit()
+    if not snapshot.get("qr_url"):
+        lab = db.get(LabSetting, report.lab_id)
+        snapshot["share_token"] = report.share_token
+        snapshot["qr_url"] = build_qr_url(report.share_token, lab.public_base_url if lab else None)
     pdf_bytes = build_lab_report_pdf(snapshot, is_draft=False)
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{report.pdf_filename}"'},
     )
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: Direct Image-to-Result Upload & AI Double-Check Verification
+# ---------------------------------------------------------------------------
+
+
+class ManualConfirmRequest(BaseModel):
+    notes: str | None = None
+
+
+class SourceImageUploadRequest(BaseModel):
+    filename: str = "source_image.jpg"
+    content_type: str | None = None
+    image_data_url: str
+
+
+def _serialize_upload(u: ReportSourceUpload) -> dict:
+    return {
+        "id": u.id,
+        "order_id": u.order_id,
+        "filename": u.filename,
+        "content_type": u.content_type,
+        "file_size_bytes": u.file_size_bytes,
+        "image_data_url": u.image_data_url,
+        "extraction_status": u.extraction_status,
+        "verification_mode": u.verification_mode,
+        "extracted": json.loads(u.extracted_json) if u.extracted_json else [],
+        "verification": json.loads(u.verification_json) if u.verification_json else None,
+        "notes": u.notes,
+        "uploaded_by_name": u.uploaded_by_name,
+        "verified_by_name": u.verified_by_name,
+        "verified_at": u.verified_at.isoformat() if u.verified_at else None,
+        "created_at": u.created_at.isoformat() if u.created_at else None,
+    }
+
+
+@router.get("/orders/{order_id}/uploads")
+def list_order_source_uploads(
+    order_id: int,
+    current_user: StaffUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    _load_order_full(db, order_id, current_user.lab_id)
+    rows = db.scalars(
+        select(ReportSourceUpload)
+        .where(
+            ReportSourceUpload.order_id == order_id,
+            ReportSourceUpload.lab_id == current_user.lab_id,
+        )
+        .order_by(ReportSourceUpload.created_at.desc())
+    ).all()
+    return [_serialize_upload(r) for r in rows]
+
+
+@router.post("/orders/{order_id}/uploads", status_code=status.HTTP_201_CREATED)
+def upload_order_source_image(
+    order_id: int,
+    payload: SourceImageUploadRequest,
+    current_user: StaffUser = Depends(
+        require_roles("administrator", "technician", "approver")
+    ),
+    db: Session = Depends(get_db),
+):
+    """Upload a lab analyzer/worksheet photo (from phone camera or laptop) & attempt extraction."""
+    import base64
+
+    order = _load_order_full(db, order_id, current_user.lab_id)
+    if "," not in payload.image_data_url or not payload.image_data_url.startswith("data:"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Image must be a valid base64 data URL (PNG, JPEG, or WebP).",
+        )
+    header, b64_part = payload.image_data_url.split(",", 1)
+    inferred_mime = header.split(";")[0].replace("data:", "").strip() or payload.content_type
+    try:
+        raw = base64.b64decode(b64_part, validate=True)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid base64 image payload.",
+        ) from exc
+
+    try:
+        mime, data_url, size_bytes = validate_and_encode_image(raw, inferred_mime)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+
+    sheet = get_order_result_sheet(order.id, current_user=current_user, db=db)
+    expected_params = [p.model_dump() for p in sheet.parameters]
+    extraction = extract_results_from_image(data_url, expected_params)
+
+    upload = ReportSourceUpload(
+        lab_id=current_user.lab_id,
+        order_id=order.id,
+        filename=(payload.filename or "source_image.jpg")[:180],
+        content_type=mime,
+        file_size_bytes=size_bytes,
+        image_data_url=data_url,
+        extraction_status=extraction["extraction_status"],
+        verification_mode=extraction["verification_mode"],
+        extracted_json=json.dumps(extraction.get("extracted", [])),
+        notes=extraction.get("message", "")[:500],
+        uploaded_by_id=current_user.id,
+        uploaded_by_name=current_user.full_name,
+    )
+    db.add(upload)
+    record_audit_log(
+        db,
+        user=current_user,
+        action="result_image.upload",
+        entity_type="order",
+        entity_id=order.order_code,
+        summary=f"Uploaded result source image '{upload.filename}' ({upload.extraction_status}).",
+    )
+    db.commit()
+    db.refresh(upload)
+    return _serialize_upload(upload)
+
+
+@router.post("/orders/{order_id}/uploads/{upload_id}/verify")
+def verify_upload_against_results(
+    order_id: int,
+    upload_id: int,
+    current_user: StaffUser = Depends(
+        require_roles("administrator", "technician", "approver")
+    ),
+    db: Session = Depends(get_db),
+):
+    """Double-check currently entered parameter results against the uploaded source image."""
+    order = _load_order_full(db, order_id, current_user.lab_id)
+    upload = db.get(ReportSourceUpload, upload_id)
+    if (
+        upload is None
+        or upload.order_id != order.id
+        or upload.lab_id != current_user.lab_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Uploaded source image not found."
+        )
+
+    sheet = get_order_result_sheet(order.id, current_user=current_user, db=db)
+    current_params = [p.model_dump() for p in sheet.parameters]
+    result = verify_results_against_image(upload.image_data_url, current_params)
+
+    upload.verification_mode = result["verification_mode"]
+    upload.verification_json = json.dumps(result)
+    upload.extraction_status = result["status"]
+    upload.notes = result.get("summary", "")[:500]
+    if result["status"] == "verified":
+        upload.verified_at = datetime.now()
+        upload.verified_by_id = current_user.id
+        upload.verified_by_name = (
+            f"AI Vision ({result['verification_mode']}) · triggered by {current_user.full_name}"
+        )
+
+    record_audit_log(
+        db,
+        user=current_user,
+        action="result_image.verify",
+        entity_type="order",
+        entity_id=order.order_code,
+        summary=f"Image verification run on '{upload.filename}': {result['status']} ({result['verification_mode']}).",
+    )
+    db.commit()
+    db.refresh(upload)
+    return _serialize_upload(upload)
+
+
+@router.post("/orders/{order_id}/uploads/{upload_id}/confirm-manual")
+def confirm_manual_image_check(
+    order_id: int,
+    upload_id: int,
+    payload: ManualConfirmRequest,
+    current_user: StaffUser = Depends(
+        require_roles("administrator", "technician", "approver")
+    ),
+    db: Session = Depends(get_db),
+):
+    """Record explicit human double-check confirmation of entered values against source image."""
+    order = _load_order_full(db, order_id, current_user.lab_id)
+    upload = db.get(ReportSourceUpload, upload_id)
+    if (
+        upload is None
+        or upload.order_id != order.id
+        or upload.lab_id != current_user.lab_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Uploaded source image not found."
+        )
+
+    upload.extraction_status = "verified"
+    upload.verified_at = datetime.now()
+    upload.verified_by_id = current_user.id
+    upload.verified_by_name = current_user.full_name
+    note_text = (payload.notes or "Manually double-checked against source image.").strip()
+    upload.notes = note_text[:500]
+
+    record_audit_log(
+        db,
+        user=current_user,
+        action="result_image.manual_verify",
+        entity_type="order",
+        entity_id=order.order_code,
+        summary=f"Confirmed manual double-check against '{upload.filename}': {note_text}",
+    )
+    db.commit()
+    db.refresh(upload)
+    return _serialize_upload(upload)

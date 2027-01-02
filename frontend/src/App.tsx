@@ -8,6 +8,7 @@ import Dashboard from "./pages/Dashboard";
 import Login from "./pages/Login";
 import Patients from "./pages/Patients";
 import PlaceholderPage from "./pages/PlaceholderPage";
+import PublicReport from "./pages/PublicReport";
 import Registration from "./pages/Registration";
 import Reports from "./pages/Reports";
 import Results from "./pages/Results";
@@ -41,6 +42,7 @@ export default function App() {
       <BrowserRouter>
         <Routes>
           <Route path="/login" element={<Login />} />
+          <Route path="/r/:token" element={<PublicReport />} />
 
           <Route
             path="/"
