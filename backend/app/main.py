@@ -65,6 +65,7 @@ app.include_router(orders.router)
 app.include_router(samples.router)
 app.include_router(results.router)
 app.include_router(public_reports.router)
+app.include_router(public_reports.uploads_router)
 app.include_router(staff.router)
 app.include_router(settings.router)
 

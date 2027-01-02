@@ -568,3 +568,22 @@ class ReportSourceUpload(Base):
     verified_by_name: Mapped[Optional[str]] = mapped_column(String(120))
     verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
+
+
+class PhoneUploadSession(Base):
+    """Short-lived QR/link session allowing technicians to upload result photos from a phone."""
+
+    __tablename__ = "phone_upload_sessions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    lab_id: Mapped[int] = mapped_column(Integer, default=1, index=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), index=True)
+    token: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    status: Mapped[str] = mapped_column(
+        String(20), default="pending", index=True
+    )  # pending | uploaded | expired
+    upload_id: Mapped[Optional[int]] = mapped_column(ForeignKey("report_source_uploads.id"))
+    created_by_id: Mapped[Optional[int]] = mapped_column(ForeignKey("staff_users.id"))
+    created_by_name: Mapped[str] = mapped_column(String(120))
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)

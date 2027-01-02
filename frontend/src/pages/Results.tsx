@@ -768,6 +768,9 @@ export default function Results() {
             <ResultImageUploadPanel
               orderId={sheet.order_id}
               canEdit={canEnter}
+              onResultsAutoSeeded={() => {
+                void openOrder(sheet.order_id);
+              }}
               onApplyExtracted={(items) => {
                 setDraftValues((prev) => {
                   const next = { ...prev };

@@ -2,16 +2,19 @@
 
 import json
 import secrets
+from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import Response
+from pydantic import BaseModel
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from ..database import get_db
-from ..models import GeneratedReport
+from ..models import GeneratedReport, Order, PhoneUploadSession
 from ..pdf_report import build_lab_report_pdf
 
 router = APIRouter(prefix="/api/public/reports", tags=["public-reports"])
+uploads_router = APIRouter(prefix="/api/public/uploads", tags=["public-uploads"])
 
 
 def generate_share_token() -> str:
@@ -114,3 +117,109 @@ def download_public_report_pdf(token: str, db: Session = Depends(get_db)):
             "Cache-Control": "no-store",
         },
     )
+
+
+# ---------------------------------------------------------------------------
+# Public Phone Camera Upload (short-lived QR/link session created from laptop)
+# ---------------------------------------------------------------------------
+
+
+class PublicPhoneUploadPayload(BaseModel):
+    filename: str = "phone_capture.jpg"
+    content_type: str | None = None
+    image_data_url: str
+
+
+def _load_valid_phone_session(token: str, db: Session) -> PhoneUploadSession:
+    if not token or len(token) < 12:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Invalid upload link."
+        )
+    session = db.scalar(
+        select(PhoneUploadSession).where(PhoneUploadSession.token == token)
+    )
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Upload link not found."
+        )
+    if session.status == "pending" and session.expires_at < datetime.now():
+        session.status = "expired"
+        db.commit()
+    return session
+
+
+@uploads_router.get("/{token}")
+def get_public_phone_upload_info(token: str, db: Session = Depends(get_db)):
+    """Return safe order details for the mobile phone camera upload page."""
+    session = _load_valid_phone_session(token, db)
+    order = db.scalar(
+        select(Order)
+        .options(joinedload(Order.patient), joinedload(Order.items))
+        .where(Order.id == session.order_id)
+    )
+    if order is None:
+        raise HTTPException(status_code=404, detail="Order not found.")
+    return {
+        "token": session.token,
+        "status": session.status,
+        "expires_at": session.expires_at.isoformat(),
+        "order_code": order.order_code,
+        "patient_name": order.patient.full_name,
+        "tests": [i.test_name_snapshot for i in order.items],
+    }
+
+
+@uploads_router.post("/{token}", status_code=status.HTTP_201_CREATED)
+def submit_public_phone_upload(
+    token: str,
+    payload: PublicPhoneUploadPayload,
+    db: Session = Depends(get_db),
+):
+    """Receive photo from technician's phone, auto-seed results into DB & run AI double-check."""
+    from .results import process_source_image_upload
+
+    session = _load_valid_phone_session(token, db)
+    if session.status == "expired":
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="This phone upload link has expired. Please generate a new QR code on your laptop.",
+        )
+    if session.status == "uploaded":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A photo has already been uploaded using this link.",
+        )
+
+    order = db.scalar(
+        select(Order)
+        .options(joinedload(Order.patient), joinedload(Order.items))
+        .where(Order.id == session.order_id)
+    )
+    if order is None:
+        raise HTTPException(status_code=404, detail="Order not found.")
+
+    upload, seeded_names = process_source_image_upload(
+        db,
+        order,
+        filename=payload.filename,
+        content_type=payload.content_type,
+        image_data_url=payload.image_data_url,
+        actor_id=session.created_by_id,
+        actor_name=f"{session.created_by_name} (Phone QR)",
+        actor_role="technician",
+        source_label="phone",
+    )
+    session.status = "uploaded"
+    session.upload_id = upload.id
+    db.commit()
+
+    return {
+        "ok": True,
+        "order_code": order.order_code,
+        "upload_id": upload.id,
+        "extraction_status": upload.extraction_status,
+        "verification_mode": upload.verification_mode,
+        "auto_seeded_count": len(seeded_names),
+        "auto_seeded_parameters": seeded_names,
+        "message": upload.notes,
+    }

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import base64
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
 from pydantic import BaseModel
+from reportlab.graphics import renderSVG
+from reportlab.graphics.barcode.qr import QrCodeWidget
+from reportlab.graphics.shapes import Drawing
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
@@ -20,6 +24,7 @@ from ..models import (
     OrderItem,
     Patient,
     PatientVisit,
+    PhoneUploadSession,
     ReferenceInterval,
     ReportSourceUpload,
     ResultAuditEntry,
@@ -973,26 +978,210 @@ def list_order_source_uploads(
     return [_serialize_upload(r) for r in rows]
 
 
-@router.post("/orders/{order_id}/uploads", status_code=status.HTTP_201_CREATED)
-def upload_order_source_image(
-    order_id: int,
-    payload: SourceImageUploadRequest,
-    current_user: StaffUser = Depends(
-        require_roles("administrator", "technician", "approver")
-    ),
-    db: Session = Depends(get_db),
-):
-    """Upload a lab analyzer/worksheet photo (from phone camera or laptop) & attempt extraction."""
-    import base64
+def _make_qr_svg_data_url(url: str, size: int = 200) -> str:
+    """Render a crisp vector QR code as a base64 SVG data URL (zero extra dependencies)."""
+    qr = QrCodeWidget(url)
+    bounds = qr.getBounds()
+    w = bounds[2] - bounds[0]
+    h = bounds[3] - bounds[1]
+    drawing = Drawing(size, size, transform=[size / w, 0, 0, size / h, 0, 0])
+    drawing.add(qr)
+    svg_str = renderSVG.drawToString(drawing)
+    svg_bytes = svg_str.encode("utf-8") if isinstance(svg_str, str) else svg_str
+    return f"data:image/svg+xml;base64,{base64.b64encode(svg_bytes).decode('ascii')}"
 
-    order = _load_order_full(db, order_id, current_user.lab_id)
-    if "," not in payload.image_data_url or not payload.image_data_url.startswith("data:"):
+
+def _auto_seed_extracted_values(
+    db: Session,
+    order: Order,
+    extracted_items: list[dict[str, Any]],
+    *,
+    actor_id: Optional[int],
+    actor_name: str,
+    actor_role: str,
+    filename: str,
+) -> list[str]:
+    """Automatically save extracted image values into result_entries with flagging & audit trail."""
+    if not extracted_items:
+        return []
+    # Do not overwrite already approved/generated reports automatically
+    if order.status in ("approved", "report_generated"):
+        return []
+
+    patient_age = _patient_age_years(order.patient)
+    item_by_test = {item.test_id: item for item in order.items}
+    test_ids = list(item_by_test.keys())
+    if not test_ids:
+        return []
+
+    tests = db.scalars(
+        select(Test)
+        .options(selectinload(Test.parameters).selectinload(TestParameter.reference_intervals))
+        .where(Test.id.in_(test_ids))
+    ).all()
+    param_by_id: dict[int, tuple[Test, TestParameter]] = {}
+    param_by_code: dict[str, tuple[Test, TestParameter]] = {}
+    for t in tests:
+        for p in t.parameters:
+            param_by_id[p.id] = (t, p)
+            param_by_code[p.parameter_code.upper()] = (t, p)
+
+    existing_entries = db.scalars(
+        select(ResultEntry).where(ResultEntry.order_id == order.id)
+    ).all()
+    entry_map: dict[tuple[int, str], ResultEntry] = {
+        (e.test_id, e.parameter_code_snapshot): e for e in existing_entries
+    }
+
+    now = datetime.now()
+    seeded_names: list[str] = []
+
+    for ext in extracted_items:
+        match = None
+        pid = ext.get("parameter_id")
+        if pid is not None:
+            try:
+                match = param_by_id.get(int(pid))
+            except (TypeError, ValueError):
+                match = None
+        if match is None and ext.get("parameter_code"):
+            match = param_by_code.get(str(ext["parameter_code"]).strip().upper())
+        if match is None:
+            continue
+
+        test, param = match
+        order_item = item_by_test.get(test.id)
+        val_num = ext.get("value_numeric")
+        val_txt = str(ext["value_text"]).strip() if ext.get("value_text") else None
+        if val_num is not None:
+            try:
+                val_num = float(val_num)
+            except (TypeError, ValueError):
+                val_txt = val_txt or str(val_num)
+                val_num = None
+        if param.result_type == "numerical" and val_txt and val_num is None:
+            try:
+                val_num = float(val_txt)
+                val_txt = None
+            except ValueError:
+                pass
+        if val_num is None and not val_txt:
+            continue
+
+        interval = _pick_reference_interval(
+            param.reference_intervals, order.patient.gender, patient_age
+        )
+        new_flag = _compute_flag(
+            result_type=param.result_type,
+            value_numeric=val_num,
+            value_text=val_txt,
+            interval=interval,
+        )
+        new_display = f"{val_num:g}" if val_num is not None else (val_txt or "")
+        key = (test.id, param.parameter_code)
+        entry = entry_map.get(key)
+
+        if entry is None:
+            entry = ResultEntry(
+                lab_id=order.lab_id,
+                order_id=order.id,
+                order_item_id=order_item.id if order_item else None,
+                test_id=test.id,
+                parameter_id=param.id,
+                test_code_snapshot=order_item.test_code_snapshot if order_item else test.code,
+                test_name_snapshot=order_item.test_name_snapshot if order_item else test.name,
+                department_snapshot=(
+                    order_item.department_snapshot if order_item else (test.department or "OTHER")
+                ),
+                parameter_code_snapshot=param.parameter_code,
+                parameter_name_snapshot=param.parameter_name,
+                group_name_snapshot=param.group_name,
+                result_type_snapshot=param.result_type,
+                unit_snapshot=param.unit,
+                reference_text_snapshot=_format_interval_text(interval),
+                lower_limit_snapshot=interval.lower_limit if interval else None,
+                upper_limit_snapshot=interval.upper_limit if interval else None,
+                display_order=param.display_order,
+                value_numeric=val_num,
+                value_text=val_txt,
+                flag=new_flag,
+                remarks=f"Auto-seeded from image: {filename}",
+                entered_by_id=actor_id,
+                entered_at=now,
+                updated_at=now,
+            )
+            db.add(entry)
+            db.flush()
+            entry_map[key] = entry
+            old_val = None
+            old_flag = None
+        else:
+            old_val = (
+                f"{entry.value_numeric:g}"
+                if entry.value_numeric is not None
+                else entry.value_text
+            )
+            old_flag = entry.flag
+            entry.value_numeric = val_num
+            entry.value_text = val_txt
+            entry.flag = new_flag
+            entry.reference_text_snapshot = (
+                _format_interval_text(interval) or entry.reference_text_snapshot
+            )
+            entry.lower_limit_snapshot = (
+                interval.lower_limit if interval else entry.lower_limit_snapshot
+            )
+            entry.upper_limit_snapshot = (
+                interval.upper_limit if interval else entry.upper_limit_snapshot
+            )
+            entry.updated_at = now
+
+        db.add(
+            ResultAuditEntry(
+                lab_id=order.lab_id,
+                order_id=order.id,
+                result_entry_id=entry.id,
+                parameter_name=entry.parameter_name_snapshot,
+                old_value=old_val,
+                new_value=new_display or None,
+                old_flag=old_flag,
+                new_flag=new_flag,
+                reason=f"Auto-seeded from uploaded image '{filename}'",
+                staff_user_id=actor_id,
+                staff_name=actor_name,
+                staff_role=actor_role,
+                created_at=now,
+            )
+        )
+        seeded_names.append(param.parameter_name)
+
+    if seeded_names:
+        order.result_entered_at = order.result_entered_at or now
+        if order.status == "booked":
+            order.status = "draft"
+    return seeded_names
+
+
+def process_source_image_upload(
+    db: Session,
+    order: Order,
+    *,
+    filename: str,
+    content_type: str | None,
+    image_data_url: str,
+    actor_id: Optional[int],
+    actor_name: str,
+    actor_role: str,
+    source_label: str = "laptop",
+) -> tuple[ReportSourceUpload, list[str]]:
+    """Shared pipeline: validate image -> extract -> auto-seed DB results -> AI double-check."""
+    if "," not in image_data_url or not image_data_url.startswith("data:"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Image must be a valid base64 data URL (PNG, JPEG, or WebP).",
         )
-    header, b64_part = payload.image_data_url.split(",", 1)
-    inferred_mime = header.split(";")[0].replace("data:", "").strip() or payload.content_type
+    header, b64_part = image_data_url.split(",", 1)
+    inferred_mime = header.split(";")[0].replace("data:", "").strip() or content_type
     try:
         raw = base64.b64decode(b64_part, validate=True)
     except Exception as exc:
@@ -1008,36 +1197,211 @@ def upload_order_source_image(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
 
-    sheet = get_order_result_sheet(order.id, current_user=current_user, db=db)
-    expected_params = [p.model_dump() for p in sheet.parameters]
+    # Build expected parameter list straight from DB order items
+    item_test_ids = [item.test_id for item in order.items]
+    tests = db.scalars(
+        select(Test)
+        .options(selectinload(Test.parameters))
+        .where(Test.id.in_(item_test_ids))
+    ).all() if item_test_ids else []
+    expected_params: list[dict[str, Any]] = []
+    for t in tests:
+        for p in t.parameters:
+            if not p.is_enabled:
+                continue
+            expected_params.append(
+                {
+                    "parameter_id": p.id,
+                    "parameter_code": p.parameter_code,
+                    "parameter_name": p.parameter_name,
+                    "unit": p.unit,
+                    "result_type": p.result_type,
+                }
+            )
+
+    safe_name = (filename or "source_image.jpg")[:180]
     extraction = extract_results_from_image(data_url, expected_params)
+    extracted_items = extraction.get("extracted", [])
+
+    # Step 2: Automatically seed extracted values straight into result_entries (no manual typing!)
+    seeded_names = _auto_seed_extracted_values(
+        db,
+        order,
+        extracted_items,
+        actor_id=actor_id,
+        actor_name=actor_name,
+        actor_role=actor_role,
+        filename=safe_name,
+    )
+
+    # Step 3: Immediately double-check seeded DB results against the uploaded source image!
+    verification = None
+    final_status = extraction["extraction_status"]
+    final_mode = extraction["verification_mode"]
+    summary_note = extraction.get("message", "")
+
+    if seeded_names:
+        db.flush()
+        entries = db.scalars(
+            select(ResultEntry).where(ResultEntry.order_id == order.id)
+        ).all()
+        seeded_params_payload = [
+            {
+                "parameter_id": e.parameter_id,
+                "parameter_code": e.parameter_code_snapshot,
+                "parameter_name": e.parameter_name_snapshot,
+                "value_numeric": e.value_numeric,
+                "value_text": e.value_text,
+                "unit": e.unit_snapshot,
+            }
+            for e in entries
+        ]
+        verification = verify_results_against_image(data_url, seeded_params_payload)
+        final_status = verification["status"]
+        final_mode = verification["verification_mode"]
+        summary_note = (
+            f"Auto-seeded {len(seeded_names)} parameter(s) from {source_label} photo. "
+            + verification.get("summary", "")
+        )
 
     upload = ReportSourceUpload(
-        lab_id=current_user.lab_id,
+        lab_id=order.lab_id,
         order_id=order.id,
-        filename=(payload.filename or "source_image.jpg")[:180],
+        filename=safe_name,
         content_type=mime,
         file_size_bytes=size_bytes,
         image_data_url=data_url,
-        extraction_status=extraction["extraction_status"],
-        verification_mode=extraction["verification_mode"],
-        extracted_json=json.dumps(extraction.get("extracted", [])),
-        notes=extraction.get("message", "")[:500],
-        uploaded_by_id=current_user.id,
-        uploaded_by_name=current_user.full_name,
+        extraction_status=final_status,
+        verification_mode=final_mode,
+        extracted_json=json.dumps(extracted_items),
+        verification_json=json.dumps(verification) if verification else None,
+        notes=summary_note[:500],
+        uploaded_by_id=actor_id,
+        uploaded_by_name=actor_name,
+        verified_at=datetime.now() if verification and final_status == "verified" else None,
+        verified_by_id=actor_id if verification and final_status == "verified" else None,
+        verified_by_name=(
+            f"AI Vision ({final_mode})"
+            if verification and final_status == "verified"
+            else None
+        ),
     )
     db.add(upload)
+    db.flush()
+    return upload, seeded_names
+
+
+@router.post("/orders/{order_id}/uploads", status_code=status.HTTP_201_CREATED)
+def upload_order_source_image(
+    order_id: int,
+    payload: SourceImageUploadRequest,
+    current_user: StaffUser = Depends(
+        require_roles("administrator", "technician", "approver")
+    ),
+    db: Session = Depends(get_db),
+):
+    """Upload a lab analyzer/worksheet photo, auto-seed extracted results, and run AI double-check."""
+    order = _load_order_full(db, order_id, current_user.lab_id)
+    upload, seeded_names = process_source_image_upload(
+        db,
+        order,
+        filename=payload.filename,
+        content_type=payload.content_type,
+        image_data_url=payload.image_data_url,
+        actor_id=current_user.id,
+        actor_name=current_user.full_name,
+        actor_role=current_user.role,
+        source_label="laptop",
+    )
     record_audit_log(
         db,
         user=current_user,
         action="result_image.upload",
         entity_type="order",
         entity_id=order.order_code,
-        summary=f"Uploaded result source image '{upload.filename}' ({upload.extraction_status}).",
+        summary=(
+            f"Uploaded result image '{upload.filename}' "
+            f"(auto-seeded: {len(seeded_names)}, status: {upload.extraction_status})."
+        ),
     )
     db.commit()
     db.refresh(upload)
-    return _serialize_upload(upload)
+    data = _serialize_upload(upload)
+    data["auto_seeded_count"] = len(seeded_names)
+    data["auto_seeded_parameters"] = seeded_names
+    return data
+
+
+@router.post("/orders/{order_id}/phone-upload-session", status_code=status.HTTP_201_CREATED)
+def create_phone_upload_session(
+    order_id: int,
+    current_user: StaffUser = Depends(
+        require_roles("administrator", "technician", "approver")
+    ),
+    db: Session = Depends(get_db),
+):
+    """Create a temporary 30-minute QR code / link so a technician can upload from their phone."""
+    order = _load_order_full(db, order_id, current_user.lab_id)
+    lab = db.get(LabSetting, current_user.lab_id)
+    base = (
+        lab.public_base_url if lab and lab.public_base_url else "http://127.0.0.1:5173"
+    ).strip().rstrip("/")
+    token = generate_share_token()
+    expires_at = datetime.now() + timedelta(minutes=30)
+
+    session = PhoneUploadSession(
+        lab_id=order.lab_id,
+        order_id=order.id,
+        token=token,
+        status="pending",
+        created_by_id=current_user.id,
+        created_by_name=current_user.full_name,
+        expires_at=expires_at,
+    )
+    db.add(session)
+    db.commit()
+    db.refresh(session)
+
+    upload_url = f"{base}/u/{token}"
+    return {
+        "token": token,
+        "order_id": order.id,
+        "order_code": order.order_code,
+        "upload_url": upload_url,
+        "qr_svg_data_url": _make_qr_svg_data_url(upload_url, size=200),
+        "status": session.status,
+        "expires_at": session.expires_at.isoformat(),
+    }
+
+
+@router.get("/orders/{order_id}/phone-upload-session/{token}")
+def get_phone_upload_session_status(
+    order_id: int,
+    token: str,
+    current_user: StaffUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Poll whether a technician has finished uploading a photo from their phone."""
+    session = db.scalar(
+        select(PhoneUploadSession).where(
+            PhoneUploadSession.order_id == order_id,
+            PhoneUploadSession.token == token,
+            PhoneUploadSession.lab_id == current_user.lab_id,
+        )
+    )
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Phone upload session not found."
+        )
+    if session.status == "pending" and session.expires_at < datetime.now():
+        session.status = "expired"
+        db.commit()
+    return {
+        "token": session.token,
+        "status": session.status,
+        "upload_id": session.upload_id,
+        "expires_at": session.expires_at.isoformat(),
+    }
 
 
 @router.post("/orders/{order_id}/uploads/{upload_id}/verify")

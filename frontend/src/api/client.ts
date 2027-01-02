@@ -596,4 +596,55 @@ export const api = {
       `/results/orders/${orderId}/uploads/${uploadId}/confirm-manual`,
       { method: "POST", body: JSON.stringify({ notes: notes || null }) }
     ),
+
+  // Phone QR Upload Sessions (Laptop -> Phone Camera)
+  createPhoneUploadSession: (orderId: number) =>
+    request<import("../types").PhoneUploadSession>(
+      `/results/orders/${orderId}/phone-upload-session`,
+      { method: "POST" }
+    ),
+  getPhoneUploadSessionStatus: (orderId: number, token: string) =>
+    request<{
+      token: string;
+      status: "pending" | "uploaded" | "expired";
+      upload_id: number | null;
+      expires_at: string;
+    }>(`/results/orders/${orderId}/phone-upload-session/${encodeURIComponent(token)}`),
+  getPublicPhoneUploadInfo: async (token: string) => {
+    const res = await fetch(`${BASE_URL}/public/uploads/${encodeURIComponent(token)}`);
+    if (!res.ok) {
+      throw new ApiError("Invalid or expired upload link.", res.status);
+    }
+    return res.json() as Promise<import("../types").PublicPhoneUploadInfo>;
+  },
+  submitPublicPhoneUpload: async (token: string, file: File) => {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("Could not read selected image."));
+      reader.readAsDataURL(file);
+    });
+    const res = await fetch(`${BASE_URL}/public/uploads/${encodeURIComponent(token)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        filename: file.name || "phone_capture.jpg",
+        content_type: file.type || null,
+        image_data_url: dataUrl,
+      }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new ApiError(body.detail || `Upload failed (${res.status})`, res.status);
+    }
+    return body as {
+      ok: boolean;
+      order_code: string;
+      extraction_status: string;
+      verification_mode: string;
+      auto_seeded_count: number;
+      auto_seeded_parameters: string[];
+      message: string;
+    };
+  },
 };

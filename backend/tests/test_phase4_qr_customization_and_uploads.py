@@ -268,6 +268,116 @@ class Phase4Tests(unittest.TestCase):
         self.assertEqual(listing.status_code, 200)
         self.assertEqual(len(listing.json()), 1)
 
+    def test_phone_qr_upload_and_auto_seed_verify_flow(self) -> None:
+        import base64
+
+        # Create a brand-new UNENTERED HB order (status: booked)
+        reg = self.client.post(
+            "/api/patients",
+            json={
+                "full_name": "Phone QR Patient",
+                "date_of_birth": "1995-03-15",
+                "gender": "Female",
+                "phone": "9444444444",
+                "test_ids": [self.hb_test_id],
+            },
+            headers=self.admin_headers,
+        )
+        self.assertEqual(reg.status_code, 201)
+        order_id = reg.json()["orders"][0]["id"]
+
+        # 1. Laptop creates temporary Phone QR upload session
+        sess_res = self.client.post(
+            f"/api/results/orders/{order_id}/phone-upload-session",
+            headers=self.tech_headers,
+        )
+        self.assertEqual(sess_res.status_code, 201)
+        sess = sess_res.json()
+        self.assertEqual(sess["status"], "pending")
+        self.assertTrue(sess["qr_svg_data_url"].startswith("data:image/svg+xml;base64,"))
+        self.assertIn(f"/u/{sess['token']}", sess["upload_url"])
+
+        # 2. Phone opens /u/{token} (no auth needed)
+        info = self.client.get(f"/api/public/uploads/{sess['token']}")
+        self.assertEqual(info.status_code, 200)
+        self.assertEqual(info.json()["patient_name"], "Phone QR Patient")
+        self.assertEqual(info.json()["status"], "pending")
+
+        # 3. Phone snaps & uploads photo -> mock AI Vision extraction + double-check
+        png_b64 = base64.b64encode(_make_tiny_png()).decode("ascii")
+        fake_extract = {
+            "verification_mode": "gemini_vision",
+            "extraction_status": "extracted",
+            "message": "Read Hb 13.8 g/dL clearly.",
+            "extracted": [
+                {
+                    "parameter_code": "HB",
+                    "parameter_name": "Haemoglobin (Hb%)",
+                    "value_numeric": 13.8,
+                    "value_text": None,
+                    "unit_seen": "g/dL",
+                    "confidence": "high",
+                }
+            ],
+        }
+        fake_verify = {
+            "verification_mode": "gemini_vision",
+            "status": "verified",
+            "summary": "All readable values match the source image.",
+            "mismatches_count": 0,
+            "checks": [
+                {
+                    "parameter_code": "HB",
+                    "parameter_name": "Haemoglobin (Hb%)",
+                    "entered_value": "13.8",
+                    "image_value": "13.8",
+                    "status": "match",
+                    "note": "Exact match",
+                }
+            ],
+        }
+        with patch("app.routers.results.extract_results_from_image", return_value=fake_extract), patch(
+            "app.routers.results.verify_results_against_image", return_value=fake_verify
+        ):
+            up = self.client.post(
+                f"/api/public/uploads/{sess['token']}",
+                json={
+                    "filename": "phone_hb.png",
+                    "content_type": "image/png",
+                    "image_data_url": f"data:image/png;base64,{png_b64}",
+                },
+            )
+        self.assertEqual(up.status_code, 201)
+        up_json = up.json()
+        self.assertEqual(up_json["auto_seeded_count"], 1)
+        self.assertEqual(up_json["extraction_status"], "verified")
+
+        # 4. Verify the DB result_entries were AUTOMATICALLY seeded (no manual typing!)
+        sheet = self.client.get(
+            f"/api/results/orders/{order_id}", headers=self.tech_headers
+        ).json()
+        self.assertEqual(sheet["order_status"], "draft")
+        self.assertEqual(sheet["parameters"][0]["value_numeric"], 13.8)
+
+        # 5. Laptop poll sees status == "uploaded"
+        poll = self.client.get(
+            f"/api/results/orders/{order_id}/phone-upload-session/{sess['token']}",
+            headers=self.tech_headers,
+        )
+        self.assertEqual(poll.status_code, 200)
+        self.assertEqual(poll.json()["status"], "uploaded")
+
+        # 6. Re-using the same phone upload token is rejected (409)
+        dup = self.client.post(
+            f"/api/public/uploads/{sess['token']}",
+            json={
+                "filename": "phone_hb2.png",
+                "content_type": "image/png",
+                "image_data_url": f"data:image/png;base64,{png_b64}",
+            },
+        )
+        self.assertEqual(dup.status_code, 409)
+
 
 if __name__ == "__main__":
     unittest.main()

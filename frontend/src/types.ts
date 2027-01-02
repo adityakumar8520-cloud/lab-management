@@ -665,6 +665,27 @@ export interface ReportSourceUpload {
   verified_by_name: string | null;
   verified_at: string | null;
   created_at: string | null;
+  auto_seeded_count?: number;
+  auto_seeded_parameters?: string[];
+}
+
+export interface PhoneUploadSession {
+  token: string;
+  order_id: number;
+  order_code: string;
+  upload_url: string;
+  qr_svg_data_url: string;
+  status: "pending" | "uploaded" | "expired";
+  expires_at: string;
+}
+
+export interface PublicPhoneUploadInfo {
+  token: string;
+  status: "pending" | "uploaded" | "expired";
+  expires_at: string;
+  order_code: string;
+  patient_name: string;
+  tests: string[];
 }
 
 export interface PublicReportView {
