@@ -9,11 +9,13 @@ import {
   History,
   Phone,
   Search,
+  Trash2,
   UserPlus,
   X,
 } from "lucide-react";
 import { api, ApiError } from "../api/client";
 import Layout from "../components/Layout";
+import { useAuth } from "../context/AuthContext";
 import type {
   GenderType,
   PatientDetail,
@@ -41,6 +43,8 @@ function formatDateTime(iso: string | null): string {
 }
 
 export default function Patients() {
+  const { user } = useAuth();
+  const isAdmin = user?.role === "administrator";
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [patients, setPatients] = useState<PatientSummary[]>([]);
@@ -122,6 +126,25 @@ export default function Patients() {
       }
     }
   }, [searchParams, openPatientDetail]);
+
+  const handleDeletePatient = async (patient: PatientSummary) => {
+    const confirmed = window.confirm(
+      `Delete patient "${patient.full_name}" (${patient.patient_code}) and all their visits, orders, samples, and reports? This cannot be undone.`
+    );
+    if (!confirmed) return;
+    setError(null);
+    try {
+      await api.deletePatient(patient.id);
+      if (selectedPatient?.id === patient.id) {
+        setSelectedPatient(null);
+      }
+      await fetchPatients();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not delete patient."
+      );
+    }
+  };
 
   const closeDetail = () => {
     setSelectedPatient(null);
@@ -394,6 +417,16 @@ export default function Patients() {
                           <Edit3 className="h-3.5 w-3.5" />
                           Edit
                         </button>
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDeletePatient(patient)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-red-200 px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Delete
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>

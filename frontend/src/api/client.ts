@@ -158,6 +158,11 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
+  deletePatient: (id: number) =>
+    request<{ ok: boolean; deleted_patient_code: string; deleted_orders: number }>(
+      `/patients/${id}`,
+      { method: "DELETE" }
+    ),
 
   createPatientVisit: (patientId: number, payload: PatientVisitCreatePayload) =>
     request<PatientVisit>(`/patients/${patientId}/visits`, {

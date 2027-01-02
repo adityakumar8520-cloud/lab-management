@@ -4,11 +4,27 @@ from datetime import date, datetime, time
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from ..database import get_db
-from ..models import Doctor, Order, Patient, PatientVisit, StaffUser
+from ..models import (
+    Doctor,
+    GeneratedReport,
+    Order,
+    OrderItem,
+    Patient,
+    PatientVisit,
+    Payment,
+    PhoneUploadSession,
+    ReportSourceUpload,
+    ResultAuditEntry,
+    ResultEntry,
+    Sample,
+    SampleEvent,
+    SampleOrderItem,
+    StaffUser,
+)
 from ..schemas import (
     PatientCreate,
     PatientDetail,
@@ -440,3 +456,62 @@ def create_patient_visit(
         result.report_code = created_order.report_code
         result.total_amount = float(created_order.total_amount or 0.0)
     return result
+
+
+@router.delete("/{patient_id}")
+def delete_patient(
+    patient_id: int,
+    current_user: StaffUser = Depends(require_roles("administrator")),
+    db: Session = Depends(get_db),
+):
+    """Permanently delete a patient and all associated visits, orders, samples, and reports (admin only)."""
+    patient = db.get(Patient, patient_id)
+    if patient is None or patient.lab_id != current_user.lab_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Patient not found."
+        )
+
+    patient_code = patient.patient_code
+    patient_name = patient.full_name
+
+    order_ids = list(
+        db.scalars(select(Order.id).where(Order.patient_id == patient.id)).all()
+    )
+    if order_ids:
+        sample_ids = list(
+            db.scalars(select(Sample.id).where(Sample.order_id.in_(order_ids))).all()
+        )
+        if sample_ids:
+            db.execute(delete(SampleEvent).where(SampleEvent.sample_id.in_(sample_ids)))
+            db.execute(delete(SampleOrderItem).where(SampleOrderItem.sample_id.in_(sample_ids)))
+            db.execute(delete(Sample).where(Sample.id.in_(sample_ids)))
+
+        db.execute(delete(PhoneUploadSession).where(PhoneUploadSession.order_id.in_(order_ids)))
+        db.execute(delete(ReportSourceUpload).where(ReportSourceUpload.order_id.in_(order_ids)))
+        db.execute(delete(GeneratedReport).where(GeneratedReport.order_id.in_(order_ids)))
+        db.execute(delete(ResultAuditEntry).where(ResultAuditEntry.order_id.in_(order_ids)))
+        db.execute(delete(ResultEntry).where(ResultEntry.order_id.in_(order_ids)))
+        db.execute(delete(Payment).where(Payment.order_id.in_(order_ids)))
+        db.execute(delete(OrderItem).where(OrderItem.order_id.in_(order_ids)))
+        db.execute(delete(Order).where(Order.id.in_(order_ids)))
+
+    db.execute(delete(PatientVisit).where(PatientVisit.patient_id == patient.id))
+    db.delete(patient)
+
+    record_audit_log(
+        db,
+        user=current_user,
+        action="patient.delete",
+        entity_type="patient",
+        entity_id=patient_code,
+        summary=(
+            f"Deleted patient {patient_code} ({patient_name}) "
+            f"and {len(order_ids)} associated order(s)."
+        ),
+    )
+    db.commit()
+    return {
+        "ok": True,
+        "deleted_patient_code": patient_code,
+        "deleted_orders": len(order_ids),
+    }
