@@ -49,6 +49,8 @@ ANALYZER_ALIASES: dict[str, tuple[str, float]] = {
     "NEU%": ("NEUT", 1.0),
     "NEUT%": ("NEUT", 1.0),
     "NEUT": ("NEUT", 1.0),
+    "MID%": ("EOS", 1.0),   # 3-part analyzer MID% mapped to Eosinophils (EOS)
+    "MTD%": ("EOS", 1.0),   # common OCR confusion on thermal I->T
     "EOS%": ("EOS", 1.0),
     "EOS": ("EOS", 1.0),
     "MON%": ("MONO", 1.0),
@@ -365,10 +367,12 @@ def _extract_with_windows_ocr(
     }
     rows = _group_words_into_rows(words)
     found_by_code: dict[str, dict[str, Any]] = {}
+    row_codes: list[str | None] = []
     warnings: list[str] = []
 
     for row in rows:
         if len(row) < 2:
+            row_codes.append(None)
             continue
         label_raw = row[0]["text"].strip().upper().replace(" ", "")
         start_idx = 1
@@ -382,10 +386,12 @@ def _extract_with_windows_ocr(
                 label_raw = combined
                 start_idx = 2
         if label_raw not in ANALYZER_ALIASES and label_raw not in expected_by_code:
+            row_codes.append(None)
             continue
         target_code, mult = ANALYZER_ALIASES.get(label_raw, (label_raw, 1.0))
         param = expected_by_code.get(target_code)
         if param is None or target_code in found_by_code:
+            row_codes.append(target_code if param is not None else None)
             continue
 
         # Find first numeric token to the right of the label
@@ -397,6 +403,7 @@ def _extract_with_windows_ocr(
                 break
         if val_num is None:
             warnings.append(f"{label_raw}: unreadable value")
+            row_codes.append(target_code)
             continue
 
         # Unit conversion (e.g. WBC 12.5 10^9/L -> TLC 12500 /cumm)
@@ -410,6 +417,7 @@ def _extract_with_windows_ocr(
             warnings.append(
                 f"{param['parameter_name']}: skipped suspicious OCR reading ({val_num:g}) — please verify manually"
             )
+            row_codes.append(target_code)
             continue
 
         found_by_code[target_code] = {
@@ -421,6 +429,80 @@ def _extract_with_windows_ocr(
             "unit_seen": param.get("unit"),
             "confidence": "medium",
         }
+        row_codes.append(target_code)
+
+    # Contextual recovery for standard 3-part CBC strip rows whose far-left label OCR dropped:
+    # - Between RBC and HCT (with g/dL or value in 4..22) -> HGB (HB)
+    # - Between MPV and P_LCR/P_LCC (single value in 0.05..1.0) -> PCT
+    for i, row in enumerate(rows):
+        if row_codes[i] is not None:
+            continue
+        prev_code = next((row_codes[j] for j in range(i - 1, -1, -1) if row_codes[j]), None)
+        next_code = next((row_codes[j] for j in range(i + 1, len(rows)) if row_codes[j]), None)
+
+        if "HB" not in found_by_code and "HB" in expected_by_code and prev_code == "RBC" and next_code == "HCT":
+            for tok in row:
+                num = _parse_numeric_token(tok["text"])
+                if num is not None and 4.0 <= num <= 22.0:
+                    p = expected_by_code["HB"]
+                    found_by_code["HB"] = {
+                        "parameter_id": p["parameter_id"],
+                        "parameter_code": p["parameter_code"],
+                        "parameter_name": p["parameter_name"],
+                        "value_numeric": num,
+                        "value_text": None,
+                        "unit_seen": p.get("unit"),
+                        "confidence": "low",
+                    }
+                    warnings.append(f"HB ({num:g}): label missed by OCR, recovered between RBC & HCT — verify")
+                    break
+
+        if (
+            "PCT" not in found_by_code
+            and "PCT" in expected_by_code
+            and prev_code == "MPV"
+            and next_code in ("P_LCR", "P_LCC")
+        ):
+            for tok in row:
+                num = _parse_numeric_token(tok["text"])
+                if num is not None and 0.05 <= num <= 1.0:
+                    p = expected_by_code["PCT"]
+                    found_by_code["PCT"] = {
+                        "parameter_id": p["parameter_id"],
+                        "parameter_code": p["parameter_code"],
+                        "parameter_name": p["parameter_name"],
+                        "value_numeric": num,
+                        "value_text": None,
+                        "unit_seen": p.get("unit"),
+                        "confidence": "low",
+                    }
+                    warnings.append(f"PCT ({num:g}): label missed by OCR, recovered between MPV & P_LCR — verify")
+                    break
+
+    # Auto-calculate Monocytes (MONO) as remainder of 100 - (LYMPH + EOS + NEUT) when all 3 are present
+    if (
+        "MONO" in expected_by_code
+        and "MONO" not in found_by_code
+        and all(k in found_by_code for k in ("LYMPH", "EOS", "NEUT"))
+    ):
+        lym = float(found_by_code["LYMPH"]["value_numeric"] or 0)
+        eos = float(found_by_code["EOS"]["value_numeric"] or 0)
+        neut = float(found_by_code["NEUT"]["value_numeric"] or 0)
+        rem = round(100.0 - (lym + eos + neut), 2)
+        if 0.0 <= rem <= 100.0:
+            if rem == -0.0:
+                rem = 0.0
+            p = expected_by_code["MONO"]
+            found_by_code["MONO"] = {
+                "parameter_id": p["parameter_id"],
+                "parameter_code": p["parameter_code"],
+                "parameter_name": p["parameter_name"],
+                "value_numeric": rem,
+                "value_text": None,
+                "unit_seen": p.get("unit"),
+                "confidence": "medium",
+            }
+            warnings.append(f"MONO ({rem:g}%): auto-calculated as 100 - (LYMPH + EOS + NEUT)")
 
     return list(found_by_code.values()), warnings
 
